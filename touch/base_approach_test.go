@@ -140,3 +140,13 @@ func TestBaseApproachValidate(t *testing.T) {
 	test.That(t, deps, test.ShouldContain, "lidar-front")
 	test.That(t, deps, test.ShouldContain, "base")
 }
+
+func TestIsSelfPoint(t *testing.T) {
+	g, err := spatialmath.NewBox(spatialmath.NewPoseFromPoint(r3.Vector{X: 400, Z: 700}), r3.Vector{X: 100, Y: 100, Z: 100}, "gripper")
+	test.That(t, err, test.ShouldBeNil)
+	self := []spatialmath.Geometry{g}
+	test.That(t, isSelfPoint(r3.Vector{X: 400, Z: 700}, self, 50), test.ShouldBeTrue)
+	test.That(t, isSelfPoint(r3.Vector{X: 490, Z: 700}, self, 50), test.ShouldBeTrue)
+	test.That(t, isSelfPoint(r3.Vector{X: 600, Z: 700}, self, 50), test.ShouldBeFalse)
+	test.That(t, isSelfPoint(r3.Vector{X: 600, Z: 700}, nil, 50), test.ShouldBeFalse)
+}

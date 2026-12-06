@@ -16,6 +16,7 @@ import (
 	toggleswitch "go.viam.com/rdk/components/switch"
 	"go.viam.com/rdk/logging"
 	"go.viam.com/rdk/pointcloud"
+	"go.viam.com/rdk/referenceframe"
 	"go.viam.com/rdk/resource"
 	"go.viam.com/rdk/robot/framesystem"
 	"go.viam.com/rdk/services/vision"
@@ -78,6 +79,9 @@ type BaseApproachConfig struct {
 	// Footprint overrides the footprint read from the base's frame geometry.
 	Footprint *Footprint `json:"footprint,omitempty"`
 
+	// SelfMarginMm: safety-sensor points within this distance of the robot's own geometries (from the
+	// frame system, e.g. arms and grippers) are ignored. Negative disables the self filter.
+	SelfMarginMm        float64 `json:"self_margin_mm,omitempty"`
 	StopDistanceMm      float64 `json:"stop_distance_mm,omitempty"`
 	SideMarginMm        float64 `json:"side_margin_mm,omitempty"`
 	MinObstacleHeightMm float64 `json:"min_obstacle_height_mm,omitempty"`
@@ -100,6 +104,7 @@ func defaultF(v, d float64) float64 {
 }
 
 func (c *BaseApproachConfig) stopDistance() float64 { return defaultF(c.StopDistanceMm, 150) }
+func (c *BaseApproachConfig) selfMargin() float64   { return defaultF(c.SelfMarginMm, 50) }
 func (c *BaseApproachConfig) sideMargin() float64   { return defaultF(c.SideMarginMm, 75) }
 func (c *BaseApproachConfig) minHeight() float64    { return defaultF(c.MinObstacleHeightMm, 50) }
 func (c *BaseApproachConfig) maxHeight() float64    { return defaultF(c.MaxObstacleHeightMm, 2000) }
@@ -423,15 +428,20 @@ func (ba *BaseApproach) approach(ctx context.Context) (map[string]interface{}, e
 
 // look gathers the target and obstacle points and decides on the next step.
 func (ba *BaseApproach) look(ctx context.Context, fp Footprint, seenBefore bool) (approachStep, bool, error) {
-	target, err := ba.targetPoints(ctx)
+	target, targetDebug, err := ba.targetPoints(ctx)
 	if err != nil {
 		return approachStep{}, false, err
+	}
+
+	self, err := ba.selfGeometries(ctx)
+	if err != nil {
+		ba.logger.Warnf("not filtering robot self points: %v", err)
 	}
 
 	obstacles := append([]r3.Vector{}, target...)
 	perSource := map[string]interface{}{"target": finiteOrNil(corridorClearance(fp, ba.cfg.sideMargin(), target))}
 	for _, s := range ba.sensors {
-		pts, err := ba.cameraPointsInBase(ctx, s.name, s.cam, nil)
+		pts, err := ba.cameraPointsInBase(ctx, s.name, s.cam, self)
 		if err != nil {
 			return approachStep{}, false, fmt.Errorf("safety sensor %s: %w", s.name, err)
 		}
@@ -450,12 +460,15 @@ func (ba *BaseApproach) look(ctx context.Context, fp Footprint, seenBefore bool)
 	step := planApproachStep(ba.cfg, fp, target, obstacles)
 	step.ClearanceBySource = perSource
 	step.Footprint = fp
+	step.SelfGeometries = len(self)
+	step.TargetObjects = targetDebug
 	return step, seen, nil
 }
 
 // targetPoints returns the points of objects labeled cfg.Label, in (forward, left, up) base coordinates,
 // height filtered.
-func (ba *BaseApproach) targetPoints(ctx context.Context) ([]r3.Vector, error) {
+func (ba *BaseApproach) targetPoints(ctx context.Context) ([]r3.Vector, []map[string]interface{}, error) {
+	debug := []map[string]interface{}{}
 	frame := ba.frameFor(ctx, ba.cfg.Camera, ba.camera)
 	objFrame := frame
 	if ba.cfg.TargetFrame != "" {
@@ -471,12 +484,23 @@ func (ba *BaseApproach) targetPoints(ctx context.Context) ([]r3.Vector, error) {
 			}
 			pts, err := ba.toBase(ctx, o.PointCloud, objFrame)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
+			}
+			if len(debug) < 8 {
+				label := ""
+				if o.Geometry != nil {
+					label = o.Geometry.Label()
+				}
+				d := pcStats(o.PointCloud)
+				d["label"] = label
+				d["frame"] = objFrame
+				d["kept_points_in_base"] = len(pts)
+				debug = append(debug, d)
 			}
 			out = append(out, pts...)
 		}
 		if len(out) > 0 {
-			return out, nil
+			return out, debug, nil
 		}
 	} else {
 		ba.logger.Debugf("GetObjectPointClouds failed (%v), falling back to 2d detections", err)
@@ -485,14 +509,14 @@ func (ba *BaseApproach) targetPoints(ctx context.Context) ([]r3.Vector, error) {
 	// fall back to 2d detections + the camera's point cloud
 	props, err := ba.camera.Properties(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if props.IntrinsicParams == nil {
-		return []r3.Vector{}, nil
+		return []r3.Vector{}, debug, nil
 	}
 	dets, err := ba.vision.DetectionsFromCamera(ctx, ba.cfg.Camera, nil)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	matching := dets[:0]
 	for _, d := range dets {
@@ -501,17 +525,41 @@ func (ba *BaseApproach) targetPoints(ctx context.Context) ([]r3.Vector, error) {
 		}
 	}
 	if len(matching) == 0 {
-		return []r3.Vector{}, nil
+		return []r3.Vector{}, debug, nil
 	}
 	pc, err := ba.camera.NextPointCloud(ctx, nil)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	cropped, err := PCDetectCrop(pc, matching, props)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return ba.toBase(ctx, cropped, frame)
+	pts, err := ba.toBase(ctx, cropped, frame)
+	return pts, debug, err
+}
+
+// pcStats summarizes a point cloud in its own frame, for debugging frames.
+func pcStats(pc pointcloud.PointCloud) map[string]interface{} {
+	n := 0
+	var sum r3.Vector
+	mn := r3.Vector{X: math.Inf(1), Y: math.Inf(1), Z: math.Inf(1)}
+	mx := r3.Vector{X: math.Inf(-1), Y: math.Inf(-1), Z: math.Inf(-1)}
+	pc.Iterate(0, 0, func(p r3.Vector, _ pointcloud.Data) bool {
+		n++
+		sum = sum.Add(p)
+		mn = r3.Vector{X: math.Min(mn.X, p.X), Y: math.Min(mn.Y, p.Y), Z: math.Min(mn.Z, p.Z)}
+		mx = r3.Vector{X: math.Max(mx.X, p.X), Y: math.Max(mx.Y, p.Y), Z: math.Max(mx.Z, p.Z)}
+		return true
+	})
+	out := map[string]interface{}{"points": n}
+	if n > 0 {
+		c := sum.Mul(1 / float64(n))
+		out["raw_centroid"] = []float64{c.X, c.Y, c.Z}
+		out["raw_min"] = []float64{mn.X, mn.Y, mn.Z}
+		out["raw_max"] = []float64{mx.X, mx.Y, mx.Z}
+	}
+	return out
 }
 
 func (ba *BaseApproach) labelMatches(l string) bool {
@@ -526,16 +574,58 @@ func (ba *BaseApproach) frameFor(ctx context.Context, name string, c camera.Came
 	return name
 }
 
-func (ba *BaseApproach) cameraPointsInBase(ctx context.Context, name string, c camera.Camera, extra map[string]interface{}) ([]r3.Vector, error) {
-	pc, err := c.NextPointCloud(ctx, extra)
+func (ba *BaseApproach) cameraPointsInBase(ctx context.Context, name string, c camera.Camera, self []spatialmath.Geometry) ([]r3.Vector, error) {
+	pc, err := c.NextPointCloud(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
-	return ba.toBase(ctx, pc, ba.frameFor(ctx, name, c))
+	return ba.toBaseFiltered(ctx, pc, ba.frameFor(ctx, name, c), self)
+}
+
+// selfGeometries returns the robot's own geometries (everything in the frame system except the base,
+// which the footprint covers) in the base frame.
+func (ba *BaseApproach) selfGeometries(ctx context.Context) ([]spatialmath.Geometry, error) {
+	if ba.cfg.selfMargin() < 0 {
+		return nil, nil
+	}
+	fs, err := framesystem.NewFromService(ctx, ba.fsSvc, nil)
+	if err != nil {
+		return nil, err
+	}
+	inputs, err := ba.fsSvc.CurrentInputs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	li := inputs.ToLinearInputs()
+	gifs, err := referenceframe.FrameSystemGeometriesLinearInputs(fs, li)
+	if err != nil {
+		return nil, err
+	}
+	out := []spatialmath.Geometry{}
+	for name, gif := range gifs {
+		if name == ba.cfg.Base || gif == nil || len(gif.Geometries()) == 0 {
+			continue
+		}
+		tf, err := fs.Transform(li, gif, ba.cfg.Base)
+		if err != nil {
+			return nil, err
+		}
+		inBase, ok := tf.(*referenceframe.GeometriesInFrame)
+		if !ok {
+			return nil, fmt.Errorf("unexpected transform result %T", tf)
+		}
+		out = append(out, inBase.Geometries()...)
+	}
+	return out, nil
 }
 
 // toBase transforms pc from frame into the base frame and returns height-filtered (forward, left, up) points.
 func (ba *BaseApproach) toBase(ctx context.Context, pc pointcloud.PointCloud, frame string) ([]r3.Vector, error) {
+	return ba.toBaseFiltered(ctx, pc, frame, nil)
+}
+
+// toBaseFiltered is toBase, also dropping points within self_margin_mm of any of the self geometries.
+func (ba *BaseApproach) toBaseFiltered(ctx context.Context, pc pointcloud.PointCloud, frame string, self []spatialmath.Geometry) ([]r3.Vector, error) {
 	if pc == nil || pc.Size() == 0 {
 		return []r3.Vector{}, nil
 	}
@@ -547,12 +637,29 @@ func (ba *BaseApproach) toBase(ctx context.Context, pc pointcloud.PointCloud, fr
 	minH, maxH := ba.cfg.minHeight(), ba.cfg.maxHeight()
 	inBase.Iterate(0, 0, func(p r3.Vector, _ pointcloud.Data) bool {
 		l := ba.toLocal(p)
-		if l.Z >= minH && l.Z <= maxH {
-			out = append(out, l)
+		if l.Z < minH || l.Z > maxH {
+			return true
 		}
+		if isSelfPoint(p, self, ba.cfg.selfMargin()) {
+			return true
+		}
+		out = append(out, l)
 		return true
 	})
 	return out, nil
+}
+
+func isSelfPoint(p r3.Vector, self []spatialmath.Geometry, margin float64) bool {
+	if len(self) == 0 {
+		return false
+	}
+	pt := spatialmath.NewPoint(p, "")
+	for _, g := range self {
+		if hit, _, err := g.CollidesWith(pt, margin); err == nil && hit {
+			return true
+		}
+	}
+	return false
 }
 
 // footprint returns the configured footprint, or one computed from the base's frame geometry.
@@ -604,6 +711,8 @@ type approachStep struct {
 	NearestObstacle   r3.Vector // the corridor point that set ClearanceMm
 	ClearanceBySource map[string]interface{}
 	Footprint         Footprint
+	SelfGeometries    int
+	TargetObjects     []map[string]interface{}
 }
 
 // corridorClearance is the free distance ahead of the footprint front in the corridor the base sweeps.
@@ -643,6 +752,8 @@ func (s approachStep) toMap() map[string]interface{} {
 		"target_centroid":     map[string]float64{"forward": s.TargetCentroid.X, "left": s.TargetCentroid.Y, "up": s.TargetCentroid.Z},
 		"nearest_obstacle":    map[string]float64{"forward": s.NearestObstacle.X, "left": s.NearestObstacle.Y, "up": s.NearestObstacle.Z},
 		"clearance_by_source": s.ClearanceBySource,
+		"self_geometries":     s.SelfGeometries,
+		"target_objects":      s.TargetObjects,
 		"footprint":           map[string]float64{"front": s.Footprint.Front, "back": s.Footprint.Back, "left": s.Footprint.Left, "right": s.Footprint.Right},
 	}
 }

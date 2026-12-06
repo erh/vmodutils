@@ -360,7 +360,7 @@ When `write_files_to_capture_directory` is enabled, every move writes the config
 Drives a base toward an object a vision service finds (for example a table) and stops when it is as close as it can safely get. Each iteration it:
 
 1. Finds the target: points of objects labeled `label` (or all objects if `label` is empty) from the vision service's `GetObjectPointClouds` on `camera`, or, if that returns nothing, the camera's point cloud cropped to the 2D detections labeled `label` (needs camera intrinsics).
-2. Reads a point cloud from every `safety_lidars` and `safety_cameras` entry, and transforms everything into the base frame using the frame system. Points below `min_obstacle_height_mm` (the floor) or above `max_obstacle_height_mm`, and points inside the base's own footprint, are ignored.
+2. Reads a point cloud from every `safety_lidars` and `safety_cameras` entry, and transforms everything into the base frame using the frame system. Points below `min_obstacle_height_mm` (the floor) or above `max_obstacle_height_mm`, points inside the base's own footprint, and points within `self_margin_mm` of the robot's other geometries (arms, grippers) are ignored.
 3. If the target is more than `align_tolerance_deg` off center, spins to face it, but only when nothing is within the base's spin radius plus `side_margin_mm`.
 4. Otherwise measures the free distance ahead in the corridor the base sweeps (footprint width plus `side_margin_mm` per side) and moves forward `min(free - stop_distance_mm, max_step_mm)`.
 5. Stops when the next step would be shorter than `min_step_mm`, when it would need to spin more than `max_unaligned_deg` but can't safely, or after `max_iterations`.
@@ -395,6 +395,7 @@ Positions: `0` = stop, `1` = approach. Setting `1` starts the approach in the ba
 | `target_frame`           | string   | No       | Frame the vision service's object point clouds are in (e.g. `world`). Defaults to the camera's frame. |
 | `forward_axis`           | string   | No       | Which base-frame axis points forward: `+y` (Viam default), `+x`, `-y`, `-x`. |
 | `footprint`              | object   | No       | `{"front", "back", "left", "right"}` in mm from the base origin (back/right negative). Defaults to the bounding box of the base's frame geometry. |
+| `self_margin_mm`         | number   | No       | Safety-sensor points within this distance of the robot's own frame-system geometries (arms, grippers, ...) are ignored. Default 50; negative turns the self filter off. |
 | `stop_distance_mm`       | number   | No       | Gap to leave between the footprint front and the nearest obstacle. Default 150. |
 | `side_margin_mm`         | number   | No       | Extra width on each side of the drive corridor, and extra radius for spin checks. Default 75. |
 | `min_obstacle_height_mm` | number   | No       | Points lower than this (base frame z) are floor. Default 50. |

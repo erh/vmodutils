@@ -86,6 +86,9 @@ type BaseApproachConfig struct {
 	SideMarginMm        float64 `json:"side_margin_mm,omitempty"`
 	MinObstacleHeightMm float64 `json:"min_obstacle_height_mm,omitempty"`
 	MaxObstacleHeightMm float64 `json:"max_obstacle_height_mm,omitempty"`
+	// TargetMaxHeightMm drops target points higher than this (e.g. a table top is below ~900mm, while the
+	// robot's own arms can show up inside the detection box). Defaults to max_obstacle_height_mm.
+	TargetMaxHeightMm float64 `json:"target_max_height_mm,omitempty"`
 	MaxStepMm           float64 `json:"max_step_mm,omitempty"`
 	MinStepMm           float64 `json:"min_step_mm,omitempty"`
 	SpeedMmPerSec       float64 `json:"speed_mm_per_sec,omitempty"`
@@ -108,6 +111,9 @@ func (c *BaseApproachConfig) selfMargin() float64   { return defaultF(c.SelfMarg
 func (c *BaseApproachConfig) sideMargin() float64   { return defaultF(c.SideMarginMm, 75) }
 func (c *BaseApproachConfig) minHeight() float64    { return defaultF(c.MinObstacleHeightMm, 50) }
 func (c *BaseApproachConfig) maxHeight() float64    { return defaultF(c.MaxObstacleHeightMm, 2000) }
+func (c *BaseApproachConfig) targetMaxHeight() float64 {
+	return defaultF(c.TargetMaxHeightMm, c.maxHeight())
+}
 func (c *BaseApproachConfig) maxStep() float64      { return defaultF(c.MaxStepMm, 300) }
 func (c *BaseApproachConfig) minStep() float64      { return defaultF(c.MinStepMm, 20) }
 func (c *BaseApproachConfig) speed() float64        { return defaultF(c.SpeedMmPerSec, 100) }
@@ -437,6 +443,7 @@ func (ba *BaseApproach) look(ctx context.Context, fp Footprint, seenBefore bool)
 	if err != nil {
 		return approachStep{}, false, err
 	}
+	target = filterMaxHeight(target, ba.cfg.targetMaxHeight())
 
 	obstacles := append([]r3.Vector{}, target...)
 	perSource := map[string]interface{}{"target": sourceSummary(fp, ba.cfg.sideMargin(), target)}
@@ -647,6 +654,16 @@ func (ba *BaseApproach) toBaseFiltered(ctx context.Context, pc pointcloud.PointC
 		return true
 	})
 	return out, nil
+}
+
+func filterMaxHeight(pts []r3.Vector, max float64) []r3.Vector {
+	out := pts[:0]
+	for _, p := range pts {
+		if p.Z <= max {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 func isSelfPoint(p r3.Vector, self []spatialmath.Geometry, margin float64) bool {

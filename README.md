@@ -400,6 +400,7 @@ Positions: `0` = stop, `1` = approach. Setting `1` starts the approach in the ba
 | `side_margin_mm`         | number   | No       | Extra width on each side of the drive corridor, and extra radius for spin checks. Default 75. |
 | `min_obstacle_height_mm` | number   | No       | Points lower than this (base frame z) are floor. Default 50. |
 | `max_obstacle_height_mm` | number   | No       | Points higher than this are ignored. Default 2000. |
+| `target_max_height_mm`   | number   | No       | Target points higher than this are dropped, e.g. the robot's own arms inside a table's detection box. Defaults to `max_obstacle_height_mm`. |
 | `max_step_mm`            | number   | No       | Longest single forward move before looking again. Default 300. |
 | `min_step_mm`            | number   | No       | Stop when the allowed step is shorter than this. Default 20. |
 | `speed_mm_per_sec`       | number   | No       | Forward speed. Default 100. |

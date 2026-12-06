@@ -89,14 +89,14 @@ type BaseApproachConfig struct {
 	// TargetMaxHeightMm drops target points higher than this (e.g. a table top is below ~900mm, while the
 	// robot's own arms can show up inside the detection box). Defaults to max_obstacle_height_mm.
 	TargetMaxHeightMm float64 `json:"target_max_height_mm,omitempty"`
-	MaxStepMm           float64 `json:"max_step_mm,omitempty"`
-	MinStepMm           float64 `json:"min_step_mm,omitempty"`
-	SpeedMmPerSec       float64 `json:"speed_mm_per_sec,omitempty"`
-	SpinDegsPerSec      float64 `json:"spin_degs_per_sec,omitempty"`
-	AlignToleranceDeg   float64 `json:"align_tolerance_deg,omitempty"`
-	MaxUnalignedDeg     float64 `json:"max_unaligned_deg,omitempty"`
-	MinTargetPoints     int     `json:"min_target_points,omitempty"`
-	MaxIterations       int     `json:"max_iterations,omitempty"`
+	MaxStepMm         float64 `json:"max_step_mm,omitempty"`
+	MinStepMm         float64 `json:"min_step_mm,omitempty"`
+	SpeedMmPerSec     float64 `json:"speed_mm_per_sec,omitempty"`
+	SpinDegsPerSec    float64 `json:"spin_degs_per_sec,omitempty"`
+	AlignToleranceDeg float64 `json:"align_tolerance_deg,omitempty"`
+	MaxUnalignedDeg   float64 `json:"max_unaligned_deg,omitempty"`
+	MinTargetPoints   int     `json:"min_target_points,omitempty"`
+	MaxIterations     int     `json:"max_iterations,omitempty"`
 }
 
 func defaultF(v, d float64) float64 {

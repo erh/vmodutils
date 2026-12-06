@@ -392,6 +392,7 @@ Positions: `0` = stop, `1` = approach. Setting `1` starts the approach in the ba
 | `label`                  | string   | No       | Label of the target (case-insensitive). Empty means every object the vision service returns, e.g. all the squares from a chess `piece-finder`. |
 | `safety_lidars`          | []string | *        | Lidars (camera API, point clouds) used to check for obstacles. |
 | `safety_cameras`         | []string | *        | Depth cameras used to check for obstacles. *At least one safety sensor is required. |
+| `target_frame`           | string   | No       | Frame the vision service's object point clouds are in (e.g. `world`). Defaults to the camera's frame. |
 | `forward_axis`           | string   | No       | Which base-frame axis points forward: `+y` (Viam default), `+x`, `-y`, `-x`. |
 | `footprint`              | object   | No       | `{"front", "back", "left", "right"}` in mm from the base origin (back/right negative). Defaults to the bounding box of the base's frame geometry. |
 | `stop_distance_mm`       | number   | No       | Gap to leave between the footprint front and the nearest obstacle. Default 150. |
@@ -409,7 +410,7 @@ Positions: `0` = stop, `1` = approach. Setting `1` starts the approach in the ba
 
 ### DoCommand
 
-- `{"plan": true}` — look once and return what the next step would be (bearing, clearance, spin/move), without moving.
+- `{"plan": true}` — look once and return what the next step would be (bearing, clearance, spin/move), plus the target centroid, nearest obstacle and clearance per sensor in base (forward, left, up) coordinates, without moving.
 - `{"approach": true}` — run a whole approach and return when it finishes.
 - `{"start": true}` / `{"stop": true}` — same as setting position 1 / 0.
 - `{"status": true}` — result of the last approach (`state`, `reason`, `moved_mm`, `spun_deg`, `clearance_mm`, ...).

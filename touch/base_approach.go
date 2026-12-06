@@ -65,6 +65,8 @@ type BaseApproachConfig struct {
 	Base          string `json:"base"`
 	Camera        string `json:"camera"`
 	VisionService string `json:"vision_service"`
+	// TargetFrame is the frame the vision service's object point clouds are in. Defaults to the camera's frame.
+	TargetFrame string `json:"target_frame,omitempty"`
 	// Label of the target. Empty means every object the vision service returns is the target.
 	Label string `json:"label,omitempty"`
 
@@ -427,11 +429,13 @@ func (ba *BaseApproach) look(ctx context.Context, fp Footprint, seenBefore bool)
 	}
 
 	obstacles := append([]r3.Vector{}, target...)
+	perSource := map[string]interface{}{"target": finiteOrNil(corridorClearance(fp, ba.cfg.sideMargin(), target))}
 	for _, s := range ba.sensors {
 		pts, err := ba.cameraPointsInBase(ctx, s.name, s.cam, nil)
 		if err != nil {
 			return approachStep{}, false, fmt.Errorf("safety sensor %s: %w", s.name, err)
 		}
+		perSource[s.name] = finiteOrNil(corridorClearance(fp, ba.cfg.sideMargin(), pts))
 		obstacles = append(obstacles, pts...)
 	}
 
@@ -443,13 +447,20 @@ func (ba *BaseApproach) look(ctx context.Context, fp Footprint, seenBefore bool)
 		}
 	}
 
-	return planApproachStep(ba.cfg, fp, target, obstacles), seen, nil
+	step := planApproachStep(ba.cfg, fp, target, obstacles)
+	step.ClearanceBySource = perSource
+	step.Footprint = fp
+	return step, seen, nil
 }
 
 // targetPoints returns the points of objects labeled cfg.Label, in (forward, left, up) base coordinates,
 // height filtered.
 func (ba *BaseApproach) targetPoints(ctx context.Context) ([]r3.Vector, error) {
 	frame := ba.frameFor(ctx, ba.cfg.Camera, ba.camera)
+	objFrame := frame
+	if ba.cfg.TargetFrame != "" {
+		objFrame = ba.cfg.TargetFrame
+	}
 
 	objs, err := ba.vision.GetObjectPointClouds(ctx, ba.cfg.Camera, nil)
 	if err == nil {
@@ -458,7 +469,7 @@ func (ba *BaseApproach) targetPoints(ctx context.Context) ([]r3.Vector, error) {
 			if o == nil || o.PointCloud == nil || (o.Geometry != nil && !ba.labelMatches(o.Geometry.Label())) || (o.Geometry == nil && ba.cfg.Label != "") {
 				continue
 			}
-			pts, err := ba.toBase(ctx, o.PointCloud, frame)
+			pts, err := ba.toBase(ctx, o.PointCloud, objFrame)
 			if err != nil {
 				return nil, err
 			}
@@ -588,6 +599,22 @@ type approachStep struct {
 	TargetDistMm     float64 // closest target point ahead of the footprint front
 	ClearanceMm      float64 // free distance ahead of the footprint front, in the swept corridor
 	SpinSafe         bool
+
+	TargetCentroid    r3.Vector // (forward, left, up) in the base frame
+	NearestObstacle   r3.Vector // the corridor point that set ClearanceMm
+	ClearanceBySource map[string]interface{}
+	Footprint         Footprint
+}
+
+// corridorClearance is the free distance ahead of the footprint front in the corridor the base sweeps.
+func corridorClearance(fp Footprint, margin float64, pts []r3.Vector) float64 {
+	c := math.Inf(1)
+	for _, p := range pts {
+		if p.X > fp.Front && p.Y >= fp.Right-margin && p.Y <= fp.Left+margin {
+			c = math.Min(c, p.X-fp.Front)
+		}
+	}
+	return c
 }
 
 func (s approachStep) String() string {
@@ -604,15 +631,19 @@ func finiteOrNil(v float64) interface{} {
 
 func (s approachStep) toMap() map[string]interface{} {
 	return map[string]interface{}{
-		"done":               s.Done,
-		"reason":             s.Reason,
-		"spin_deg":           s.SpinDeg,
-		"move_mm":            s.MoveMm,
-		"target_seen":        s.TargetSeen,
-		"target_bearing_deg": s.TargetBearingDeg,
-		"target_dist_mm":     finiteOrNil(s.TargetDistMm),
-		"clearance_mm":       finiteOrNil(s.ClearanceMm),
-		"spin_safe":          s.SpinSafe,
+		"done":                s.Done,
+		"reason":              s.Reason,
+		"spin_deg":            s.SpinDeg,
+		"move_mm":             s.MoveMm,
+		"target_seen":         s.TargetSeen,
+		"target_bearing_deg":  s.TargetBearingDeg,
+		"target_dist_mm":      finiteOrNil(s.TargetDistMm),
+		"clearance_mm":        finiteOrNil(s.ClearanceMm),
+		"spin_safe":           s.SpinSafe,
+		"target_centroid":     map[string]float64{"forward": s.TargetCentroid.X, "left": s.TargetCentroid.Y, "up": s.TargetCentroid.Z},
+		"nearest_obstacle":    map[string]float64{"forward": s.NearestObstacle.X, "left": s.NearestObstacle.Y, "up": s.NearestObstacle.Z},
+		"clearance_by_source": s.ClearanceBySource,
+		"footprint":           map[string]float64{"front": s.Footprint.Front, "back": s.Footprint.Back, "left": s.Footprint.Left, "right": s.Footprint.Right},
 	}
 }
 
@@ -631,7 +662,10 @@ func planApproachStep(cfg *BaseApproachConfig, fp Footprint, target, obstacles [
 			step.SpinSafe = false
 		}
 		if p.X > fp.Front && p.Y >= fp.Right-margin && p.Y <= fp.Left+margin {
-			step.ClearanceMm = math.Min(step.ClearanceMm, p.X-fp.Front)
+			if p.X-fp.Front < step.ClearanceMm {
+				step.ClearanceMm = p.X - fp.Front
+				step.NearestObstacle = p
+			}
 		}
 	}
 
@@ -645,6 +679,7 @@ func planApproachStep(cfg *BaseApproachConfig, fp Footprint, target, obstacles [
 			}
 		}
 		c = c.Mul(1 / float64(len(target)))
+		step.TargetCentroid = c
 		step.TargetBearingDeg = math.Atan2(c.Y, c.X) * 180 / math.Pi
 
 		if math.Abs(step.TargetBearingDeg) > cfg.alignTol() {

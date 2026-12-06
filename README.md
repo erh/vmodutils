@@ -229,7 +229,7 @@ Vision service that segments a camera's point cloud into spatial clusters: point
 
 **API:** `rdk:component:switch`
 
-A 3-position switch that records and replays a single arm pose. The "saved" pose is stored directly in the component's cloud config — so it persists across reboots — and is replayed via the motion service or directly via the arm.
+A 3-position switch that records and replays the pose of one arm, or of several arms together. The "saved" pose is stored directly in the component's cloud config — so it persists across reboots — and is replayed via the motion service or directly via the arm.
 
 The switch has three positions:
 
@@ -243,6 +243,24 @@ Replay strategy:
 - If `joints` is set and `motion` is configured → `motion.Move` with joint goals.
 - If `joints` is set and `motion` is unset → `arm.MoveToJointPositions`.
 - If `point`/`orientation` are set and `motion` is configured → cartesian `motion.Move`.
+
+#### Multiple arms
+
+`arm` may also be a list, e.g. `"arm": ["arm-left", "arm-right"]`. A plain string (or a one-element list) works exactly as before. With more than one arm, the saved pose goes in per-arm maps instead of `joints` / `point` / `orientation`:
+
+- "update config" writes `joints_by_arm` (no `motion`) or `poses_by_arm` (with `motion`).
+- "go to" with `joints_by_arm` and `motion` → one `motion.Move` whose joint goal covers every arm; without `motion` → each arm's `MoveToJointPositions` runs at the same time, or one after another in the order listed in `arm` if `"sequential": true`.
+- "go to" with `poses_by_arm` and `motion` → one `motion.Move` with a `goal_state` holding every arm's pose.
+
+```json
+{
+  "arm": ["arm-left", "arm-right"],
+  "joints_by_arm": { "arm-left": [0, 0, 0, 0, 0, 0, 0], "arm-right": [0, 0, 0, 0, 0, 0, 0] },
+  "poses_by_arm": {
+    "arm-left": { "point": { "X": 0, "Y": 300, "Z": 500 }, "orientation": { "x": 0, "y": 0, "z": 1, "th": 0 } }
+  }
+}
+```
 
 ### Configuration
 
@@ -261,7 +279,7 @@ Replay strategy:
 
 | Name              | Type     | Required | Description                                                                                                      |
 | ----------------- | -------- | -------- | ---------------------------------------------------------------------------------------------------------------- |
-| `arm`             | string   | Yes      | Name of the arm to record and move.                                                                              |
+| `arm`             | string or string[] | Yes | Name of the arm to record and move, or a list of arms to record and move together.                     |
 | `motion`          | string   | No       | Motion service name (typically `"builtin"`). When unset, the switch uses `arm.MoveToJointPositions` directly.    |
 | `joints`          | float[]  | No       | Saved joint positions (radians). Populated automatically by the "update config" position when `motion` is unset. |
 | `point`           | vector   | No       | Saved cartesian point (mm). Populated automatically by "update config" when `motion` is set.                     |
@@ -269,6 +287,9 @@ Replay strategy:
 | `vision_services` | string[] | No       | Vision services whose `GetObjectPointClouds` results are added to the world state passed to the motion service.  |
 | `extra`           | object   | No       | Arbitrary `extra` map forwarded to `motion.Move` / `arm.MoveToJointPositions`. May not contain `goal_state`.     |
 | `constraints`     | object   | No       | Motion constraints forwarded to `motion.Move` (only used when `motion` is set).                                  |
+| `joints_by_arm`   | object   | No       | Multi-arm only: saved joint positions per arm name. Populated by "update config" when `motion` is unset.         |
+| `poses_by_arm`    | object   | No       | Multi-arm only: saved `{point, orientation}` per arm name. Populated by "update config" when `motion` is set.    |
+| `sequential`      | bool     | No       | Multi-arm, no `motion`: move the arms one at a time in the order listed in `arm` instead of all at once.         |
 
 ### DoCommand
 

@@ -14,10 +14,11 @@ The `erh:vmodutils` module bundles a few utility models for arm-based automation
 6. **`erh:vmodutils:pc-cluster`** — A vision service that segments a camera's point cloud into spatial clusters and returns them as `ObjectPointClouds`.
 7. **`erh:vmodutils:arm-position-saver`** — A switch that records the current arm pose into module config and later moves the arm back to it.
 8. **`erh:vmodutils:multi-arm-position-switch`** — A switch that moves an arm between a configured list of joint positions, one per switch index.
-9. **`erh:vmodutils:obstacle`** — A gripper that doesn't grip — it just publishes a set of static `Geometries` so the motion service can avoid them.
-10. **`erh:vmodutils:obstacle-open-box`** — A gripper that publishes the five faces of an open-top box as obstacle geometries, and can drive an arm to the box opening.
-11. **`erh:vmodutils:calibration-checker`** — A sensor that compares world-frame positions of a shared AprilTag across two or more pose trackers to detect arm/camera drift.
-12. **`erh:vmodutils:session-capture`** — A sensor wired into the data manager's `capture_control_sensor` that toggles capture on/off for a list of components and tags clips with a session id.
+9. **`erh:vmodutils:base-approach`** — A switch that drives a base toward a detected object (e.g. a table) until it is as close as it can safely get, watching a set of lidars and cameras for obstacles.
+10. **`erh:vmodutils:obstacle`** — A gripper that doesn't grip — it just publishes a set of static `Geometries` so the motion service can avoid them.
+11. **`erh:vmodutils:obstacle-open-box`** — A gripper that publishes the five faces of an open-top box as obstacle geometries, and can drive an arm to the box opening.
+12. **`erh:vmodutils:calibration-checker`** — A sensor that compares world-frame positions of a shared AprilTag across two or more pose trackers to detect arm/camera drift.
+13. **`erh:vmodutils:session-capture`** — A sensor wired into the data manager's `capture_control_sensor` that toggles capture on/off for a list of components and tags clips with a session id.
 
 It also ships one **Viam application**:
 
@@ -349,6 +350,69 @@ When `write_files_to_capture_directory` is enabled, every move writes the config
 | `capture_sub_dir_format_string`    | string    | No       | Format string (e.g. `"tag=%s"`) applied to the metadata value to produce the subdirectory name. Required alongside `capture_sub_dir_metadata_key` for a subdirectory to be created. |
 
 `DoCommand` is not implemented.
+
+---
+
+## Model: `erh:vmodutils:base-approach`
+
+**API:** `rdk:component:switch`
+
+Drives a base toward an object a vision service finds (for example a table) and stops when it is as close as it can safely get. Each iteration it:
+
+1. Finds the target: points of objects labeled `label` from the vision service's `GetObjectPointClouds` on `camera`, or, if that returns nothing, the camera's point cloud cropped to the 2D detections labeled `label` (needs camera intrinsics).
+2. Reads a point cloud from every `safety_lidars` and `safety_cameras` entry, and transforms everything into the base frame using the frame system. Points below `min_obstacle_height_mm` (the floor) or above `max_obstacle_height_mm`, and points inside the base's own footprint, are ignored.
+3. If the target is more than `align_tolerance_deg` off center, spins to face it, but only when nothing is within the base's spin radius plus `side_margin_mm`.
+4. Otherwise measures the free distance ahead in the corridor the base sweeps (footprint width plus `side_margin_mm` per side) and moves forward `min(free - stop_distance_mm, max_step_mm)`.
+5. Stops when the next step would be shorter than `min_step_mm`, when it would need to spin more than `max_unaligned_deg` but can't safely, or after `max_iterations`.
+
+The target's own points count as obstacles, so the base ends up `stop_distance_mm` from the nearest thing in front of it, normally the target. Every safety sensor and the camera must have a frame connected to the base in the frame system.
+
+Positions: `0` = stop, `1` = approach. Setting `1` starts the approach in the background and `GetPosition` reads `1` until it finishes; setting `0` cancels it and stops the base.
+
+### Configuration
+
+```json
+{
+  "base": "base",
+  "camera": "camera-forehead",
+  "vision_service": "table-detector",
+  "label": "table",
+  "safety_lidars": ["lidar-front", "lidar-back"],
+  "safety_cameras": ["camera-forehead"],
+  "forward_axis": "+y",
+  "stop_distance_mm": 150
+}
+```
+
+| Name                     | Type     | Required | Description |
+| ------------------------ | -------- | -------- | ----------- |
+| `base`                   | string   | Yes      | Base to drive. |
+| `camera`                 | string   | Yes      | Camera used to find the target. |
+| `vision_service`         | string   | Yes      | Vision service that finds the target on `camera`. |
+| `label`                  | string   | Yes      | Label of the target (case-insensitive). |
+| `safety_lidars`          | []string | *        | Lidars (camera API, point clouds) used to check for obstacles. |
+| `safety_cameras`         | []string | *        | Depth cameras used to check for obstacles. *At least one safety sensor is required. |
+| `forward_axis`           | string   | No       | Which base-frame axis points forward: `+y` (Viam default), `+x`, `-y`, `-x`. |
+| `footprint`              | object   | No       | `{"front", "back", "left", "right"}` in mm from the base origin (back/right negative). Defaults to the bounding box of the base's frame geometry. |
+| `stop_distance_mm`       | number   | No       | Gap to leave between the footprint front and the nearest obstacle. Default 150. |
+| `side_margin_mm`         | number   | No       | Extra width on each side of the drive corridor, and extra radius for spin checks. Default 75. |
+| `min_obstacle_height_mm` | number   | No       | Points lower than this (base frame z) are floor. Default 50. |
+| `max_obstacle_height_mm` | number   | No       | Points higher than this are ignored. Default 2000. |
+| `max_step_mm`            | number   | No       | Longest single forward move before looking again. Default 300. |
+| `min_step_mm`            | number   | No       | Stop when the allowed step is shorter than this. Default 20. |
+| `speed_mm_per_sec`       | number   | No       | Forward speed. Default 100. |
+| `spin_degs_per_sec`      | number   | No       | Spin speed. Default 20. |
+| `align_tolerance_deg`    | number   | No       | Spin to face the target when it is further off center than this. Default 3. |
+| `max_unaligned_deg`      | number   | No       | Give up if the target is further off than this and spinning isn't safe. Default 10. |
+| `min_target_points`      | number   | No       | Fewest target points that count as seeing it. Default 20. |
+| `max_iterations`         | number   | No       | Most look/move cycles per approach. Default 40. |
+
+### DoCommand
+
+- `{"plan": true}` — look once and return what the next step would be (bearing, clearance, spin/move), without moving.
+- `{"approach": true}` — run a whole approach and return when it finishes.
+- `{"start": true}` / `{"stop": true}` — same as setting position 1 / 0.
+- `{"status": true}` — result of the last approach (`state`, `reason`, `moved_mm`, `spun_deg`, `clearance_mm`, ...).
 
 ---
 

@@ -359,7 +359,7 @@ When `write_files_to_capture_directory` is enabled, every move writes the config
 
 Drives a base toward an object a vision service finds (for example a table) and stops when it is as close as it can safely get. Each iteration it:
 
-1. Finds the target: points of objects labeled `label` from the vision service's `GetObjectPointClouds` on `camera`, or, if that returns nothing, the camera's point cloud cropped to the 2D detections labeled `label` (needs camera intrinsics).
+1. Finds the target: points of objects labeled `label` (or all objects if `label` is empty) from the vision service's `GetObjectPointClouds` on `camera`, or, if that returns nothing, the camera's point cloud cropped to the 2D detections labeled `label` (needs camera intrinsics).
 2. Reads a point cloud from every `safety_lidars` and `safety_cameras` entry, and transforms everything into the base frame using the frame system. Points below `min_obstacle_height_mm` (the floor) or above `max_obstacle_height_mm`, and points inside the base's own footprint, are ignored.
 3. If the target is more than `align_tolerance_deg` off center, spins to face it, but only when nothing is within the base's spin radius plus `side_margin_mm`.
 4. Otherwise measures the free distance ahead in the corridor the base sweeps (footprint width plus `side_margin_mm` per side) and moves forward `min(free - stop_distance_mm, max_step_mm)`.
@@ -389,7 +389,7 @@ Positions: `0` = stop, `1` = approach. Setting `1` starts the approach in the ba
 | `base`                   | string   | Yes      | Base to drive. |
 | `camera`                 | string   | Yes      | Camera used to find the target. |
 | `vision_service`         | string   | Yes      | Vision service that finds the target on `camera`. |
-| `label`                  | string   | Yes      | Label of the target (case-insensitive). |
+| `label`                  | string   | No       | Label of the target (case-insensitive). Empty means every object the vision service returns, e.g. all the squares from a chess `piece-finder`. |
 | `safety_lidars`          | []string | *        | Lidars (camera API, point clouds) used to check for obstacles. |
 | `safety_cameras`         | []string | *        | Depth cameras used to check for obstacles. *At least one safety sensor is required. |
 | `forward_axis`           | string   | No       | Which base-frame axis points forward: `+y` (Viam default), `+x`, `-y`, `-x`. |

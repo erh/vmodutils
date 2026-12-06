@@ -65,7 +65,8 @@ type BaseApproachConfig struct {
 	Base          string `json:"base"`
 	Camera        string `json:"camera"`
 	VisionService string `json:"vision_service"`
-	Label         string `json:"label"`
+	// Label of the target. Empty means every object the vision service returns is the target.
+	Label string `json:"label,omitempty"`
 
 	SafetyLidars  []string `json:"safety_lidars,omitempty"`
 	SafetyCameras []string `json:"safety_cameras,omitempty"`
@@ -130,9 +131,6 @@ func (c *BaseApproachConfig) Validate(path string) ([]string, []string, error) {
 	}
 	if c.VisionService == "" {
 		return nil, nil, fmt.Errorf("%s: need a vision_service", path)
-	}
-	if c.Label == "" {
-		return nil, nil, fmt.Errorf("%s: need a label", path)
 	}
 	if len(c.SafetyLidars)+len(c.SafetyCameras) == 0 {
 		return nil, nil, fmt.Errorf("%s: need at least one of safety_lidars or safety_cameras", path)
@@ -457,7 +455,7 @@ func (ba *BaseApproach) targetPoints(ctx context.Context) ([]r3.Vector, error) {
 	if err == nil {
 		out := []r3.Vector{}
 		for _, o := range objs {
-			if o == nil || o.PointCloud == nil || o.Geometry == nil || !strings.EqualFold(o.Geometry.Label(), ba.cfg.Label) {
+			if o == nil || o.PointCloud == nil || (o.Geometry != nil && !ba.labelMatches(o.Geometry.Label())) || (o.Geometry == nil && ba.cfg.Label != "") {
 				continue
 			}
 			pts, err := ba.toBase(ctx, o.PointCloud, frame)
@@ -487,7 +485,7 @@ func (ba *BaseApproach) targetPoints(ctx context.Context) ([]r3.Vector, error) {
 	}
 	matching := dets[:0]
 	for _, d := range dets {
-		if strings.EqualFold(d.Label(), ba.cfg.Label) {
+		if ba.labelMatches(d.Label()) {
 			matching = append(matching, d)
 		}
 	}
@@ -503,6 +501,10 @@ func (ba *BaseApproach) targetPoints(ctx context.Context) ([]r3.Vector, error) {
 		return nil, err
 	}
 	return ba.toBase(ctx, cropped, frame)
+}
+
+func (ba *BaseApproach) labelMatches(l string) bool {
+	return ba.cfg.Label == "" || strings.EqualFold(l, ba.cfg.Label)
 }
 
 func (ba *BaseApproach) frameFor(ctx context.Context, name string, c camera.Camera) string {

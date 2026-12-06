@@ -428,24 +428,24 @@ func (ba *BaseApproach) approach(ctx context.Context) (map[string]interface{}, e
 
 // look gathers the target and obstacle points and decides on the next step.
 func (ba *BaseApproach) look(ctx context.Context, fp Footprint, seenBefore bool) (approachStep, bool, error) {
-	target, targetDebug, err := ba.targetPoints(ctx)
-	if err != nil {
-		return approachStep{}, false, err
-	}
-
 	self, err := ba.selfGeometries(ctx)
 	if err != nil {
 		ba.logger.Warnf("not filtering robot self points: %v", err)
 	}
 
+	target, targetDebug, err := ba.targetPoints(ctx, self)
+	if err != nil {
+		return approachStep{}, false, err
+	}
+
 	obstacles := append([]r3.Vector{}, target...)
-	perSource := map[string]interface{}{"target": finiteOrNil(corridorClearance(fp, ba.cfg.sideMargin(), target))}
+	perSource := map[string]interface{}{"target": sourceSummary(fp, ba.cfg.sideMargin(), target)}
 	for _, s := range ba.sensors {
 		pts, err := ba.cameraPointsInBase(ctx, s.name, s.cam, self)
 		if err != nil {
 			return approachStep{}, false, fmt.Errorf("safety sensor %s: %w", s.name, err)
 		}
-		perSource[s.name] = finiteOrNil(corridorClearance(fp, ba.cfg.sideMargin(), pts))
+		perSource[s.name] = sourceSummary(fp, ba.cfg.sideMargin(), pts)
 		obstacles = append(obstacles, pts...)
 	}
 
@@ -467,7 +467,7 @@ func (ba *BaseApproach) look(ctx context.Context, fp Footprint, seenBefore bool)
 
 // targetPoints returns the points of objects labeled cfg.Label, in (forward, left, up) base coordinates,
 // height filtered.
-func (ba *BaseApproach) targetPoints(ctx context.Context) ([]r3.Vector, []map[string]interface{}, error) {
+func (ba *BaseApproach) targetPoints(ctx context.Context, self []spatialmath.Geometry) ([]r3.Vector, []map[string]interface{}, error) {
 	debug := []map[string]interface{}{}
 	frame := ba.frameFor(ctx, ba.cfg.Camera, ba.camera)
 	objFrame := frame
@@ -482,7 +482,7 @@ func (ba *BaseApproach) targetPoints(ctx context.Context) ([]r3.Vector, []map[st
 			if o == nil || o.PointCloud == nil || (o.Geometry != nil && !ba.labelMatches(o.Geometry.Label())) || (o.Geometry == nil && ba.cfg.Label != "") {
 				continue
 			}
-			pts, err := ba.toBase(ctx, o.PointCloud, objFrame)
+			pts, err := ba.toBaseFiltered(ctx, o.PointCloud, objFrame, self)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -535,7 +535,7 @@ func (ba *BaseApproach) targetPoints(ctx context.Context) ([]r3.Vector, []map[st
 	if err != nil {
 		return nil, nil, err
 	}
-	pts, err := ba.toBase(ctx, cropped, frame)
+	pts, err := ba.toBaseFiltered(ctx, cropped, frame, self)
 	return pts, debug, err
 }
 
@@ -713,6 +713,23 @@ type approachStep struct {
 	Footprint         Footprint
 	SelfGeometries    int
 	TargetObjects     []map[string]interface{}
+}
+
+// sourceSummary reports one source's corridor clearance and the point that sets it.
+func sourceSummary(fp Footprint, margin float64, pts []r3.Vector) map[string]interface{} {
+	c := math.Inf(1)
+	var nearest r3.Vector
+	for _, p := range pts {
+		if p.X > fp.Front && p.Y >= fp.Right-margin && p.Y <= fp.Left+margin && p.X-fp.Front < c {
+			c = p.X - fp.Front
+			nearest = p
+		}
+	}
+	out := map[string]interface{}{"points": len(pts), "clearance_mm": finiteOrNil(c)}
+	if !math.IsInf(c, 1) {
+		out["nearest"] = []float64{nearest.X, nearest.Y, nearest.Z}
+	}
+	return out
 }
 
 // corridorClearance is the free distance ahead of the footprint front in the corridor the base sweeps.

@@ -37,7 +37,8 @@ func TestArmPositionSaverConfigSingleString(t *testing.T) {
 
 func TestArmPositionSaverConfigList(t *testing.T) {
 	cfg := parseArmPositionSaverConfig(t, utils.AttributeMap{
-		"arm": []any{"arm-left", "arm-right"},
+		"arm":        []any{"arm-left", "arm-right"},
+		"sequential": true,
 		"joints_by_arm": map[string]any{
 			"arm-left":  []any{0.1, 0.2},
 			"arm-right": []any{0.3, 0.4},
@@ -52,6 +53,7 @@ func TestArmPositionSaverConfigList(t *testing.T) {
 	names, err := cfg.armNames()
 	test.That(t, err, test.ShouldBeNil)
 	test.That(t, names, test.ShouldResemble, []string{"arm-left", "arm-right"})
+	test.That(t, cfg.Sequential, test.ShouldBeTrue)
 	test.That(t, cfg.JointsByArm["arm-right"], test.ShouldResemble, []float64{0.3, 0.4})
 	test.That(t, cfg.PosesByArm["arm-left"].Point.Y, test.ShouldEqual, 2.0)
 	test.That(t, cfg.PosesByArm["arm-left"].Orientation.Theta, test.ShouldEqual, 45.0)

@@ -249,7 +249,7 @@ Replay strategy:
 `arm` may also be a list, e.g. `"arm": ["arm-left", "arm-right"]`. A plain string (or a one-element list) works exactly as before. With more than one arm, the saved pose goes in per-arm maps instead of `joints` / `point` / `orientation`:
 
 - "update config" writes `joints_by_arm` (no `motion`) or `poses_by_arm` (with `motion`).
-- "go to" with `joints_by_arm` and `motion` → one `motion.Move` whose joint goal covers every arm; without `motion` → each arm's `MoveToJointPositions` runs at the same time.
+- "go to" with `joints_by_arm` and `motion` → one `motion.Move` whose joint goal covers every arm; without `motion` → each arm's `MoveToJointPositions` runs at the same time, or one after another in the order listed in `arm` if `"sequential": true`.
 - "go to" with `poses_by_arm` and `motion` → one `motion.Move` with a `goal_state` holding every arm's pose.
 
 ```json
@@ -289,6 +289,7 @@ Replay strategy:
 | `constraints`     | object   | No       | Motion constraints forwarded to `motion.Move` (only used when `motion` is set).                                  |
 | `joints_by_arm`   | object   | No       | Multi-arm only: saved joint positions per arm name. Populated by "update config" when `motion` is unset.         |
 | `poses_by_arm`    | object   | No       | Multi-arm only: saved `{point, orientation}` per arm name. Populated by "update config" when `motion` is set.    |
+| `sequential`      | bool     | No       | Multi-arm, no `motion`: move the arms one at a time in the order listed in `arm` instead of all at once.         |
 
 ### DoCommand
 

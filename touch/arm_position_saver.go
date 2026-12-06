@@ -54,6 +54,9 @@ type ArmPositionSaverConfig struct {
 	Orientation    spatialmath.OrientationVectorDegrees `json:"orientation,omitzero"`
 	JointsByArm    map[string][]float64                 `json:"joints_by_arm,omitempty"`
 	PosesByArm     map[string]ArmPose                   `json:"poses_by_arm,omitempty"`
+	// Sequential moves the arms one at a time, in the order listed in arm, instead of all at once.
+	// Only used for joints_by_arm without a motion service.
+	Sequential bool `json:"sequential,omitempty"`
 	VisionServices []string                             `json:"vision_services,omitempty"`
 	Constraints    *motionplan.Constraints              `json:"constraints,omitempty"`
 	Extra          map[string]interface{}               `json:"extra,omitempty"`
@@ -299,6 +302,9 @@ func (aps *ArmPositionSaver) saveCurrentPosition(ctx context.Context) error {
 		"constraints":     aps.cfg.Constraints,
 		"extra":           aps.cfg.Extra,
 	}
+	if aps.cfg.Sequential {
+		newConfig["sequential"] = true
+	}
 	if aps.cfg.MaxSpeedDegsPerSec > 0 {
 		newConfig["max_speed_degs_per_sec"] = aps.cfg.MaxSpeedDegsPerSec
 	}
@@ -384,6 +390,19 @@ func (aps *ArmPositionSaver) goToSavePositionMulti(ctx context.Context) error {
 				goal[name] = floatsToInputs(joints)
 			}
 			return goToPositionUsingJointToJointMotion(ctx, goal, aps.armNames[0], aps.motion, aps.visionServices, aps.fsSvc, aps.cfg.Extra, aps.cfg.Constraints, aps.logger)
+		}
+
+		if aps.cfg.Sequential {
+			for i, a := range aps.arms {
+				joints, ok := aps.cfg.JointsByArm[aps.armNames[i]]
+				if !ok {
+					continue
+				}
+				if err := goToPositionUsingMoveToJointPositions(ctx, joints, a, aps.cfg.moveOptions(), aps.cfg.Extra, aps.logger); err != nil {
+					return fmt.Errorf("arm %s: %w", aps.armNames[i], err)
+				}
+			}
+			return nil
 		}
 
 		// no motion service: move every arm at the same time

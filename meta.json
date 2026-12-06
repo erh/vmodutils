@@ -80,6 +80,12 @@
         "short_description": "drives a base as close as it safely can to a detected object, like a table"
     },
     {
+        "api": "rdk:component:switch",
+        "model": "erh:vmodutils:camera-aim",
+        "markdown_link": "README.md#model-erhvmodutilscamera-aim",
+        "short_description": "moves chosen joints (e.g. head and waist) so a detected object is centered in a camera"
+    },
+    {
         "api": "rdk:component:sensor",
         "model": "erh:vmodutils:calibration-checker",
         "markdown_link": "README.md#model-erhvmodutilscalibration-checker",

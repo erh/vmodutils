@@ -1,0 +1,649 @@
+package touch
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"sort"
+	"strings"
+	"sync"
+
+	"github.com/golang/geo/r3"
+
+	"go.viam.com/rdk/components/arm"
+	"go.viam.com/rdk/components/camera"
+	toggleswitch "go.viam.com/rdk/components/switch"
+	"go.viam.com/rdk/logging"
+	"go.viam.com/rdk/pointcloud"
+	"go.viam.com/rdk/referenceframe"
+	"go.viam.com/rdk/resource"
+	"go.viam.com/rdk/robot/framesystem"
+	"go.viam.com/rdk/services/vision"
+	"go.viam.com/rdk/spatialmath"
+	"go.viam.com/rdk/vision/objectdetection"
+
+	"github.com/erh/vmodutils"
+)
+
+// CameraAimModel moves some joints (e.g. a robot's head and waist) so a detected object lands at a chosen
+// spot in a camera's image, optionally at a chosen distance. Joint values are found numerically through the
+// frame system, so nothing robot-specific is baked in.
+var CameraAimModel = vmodutils.NamespaceFamily.WithModel("camera-aim")
+
+func init() {
+	resource.RegisterComponent(
+		toggleswitch.API,
+		CameraAimModel,
+		resource.Registration[toggleswitch.Switch, *CameraAimConfig]{
+			Constructor: newCameraAim,
+		},
+	)
+}
+
+// CameraAimArm is one arm the aim may move, and which of its joints (indexes, all if empty).
+type CameraAimArm struct {
+	Name   string `json:"name"`
+	Joints []int  `json:"joints,omitempty"`
+	// Weight is the cost of moving one of this arm's joints by one degree, in squared degrees of aim
+	// error. Higher keeps this arm still unless it is needed. Default 0.001.
+	Weight float64 `json:"weight,omitempty"`
+}
+
+type CameraAimConfig struct {
+	Camera        string `json:"camera"`
+	VisionService string `json:"vision_service"`
+	// Label of the detection to aim at. Empty means the highest-scoring detection.
+	Label string `json:"label,omitempty"`
+	// Arms that may move, in the order they are moved.
+	Arms []CameraAimArm `json:"arms"`
+
+	// ImagePoint is where the target's center should land, as fractions of the image width and height.
+	// Default [0.5, 0.5] (center).
+	ImagePoint []float64 `json:"image_point,omitempty"`
+	// DistanceMm, if set, asks for the camera to be this far from the target's center.
+	DistanceMm float64 `json:"distance_mm,omitempty"`
+	// DistanceWeight is the cost of 10 mm of distance error, in squared degrees. Default 1.
+	DistanceWeight float64 `json:"distance_weight,omitempty"`
+
+	ToleranceDeg      float64 `json:"tolerance_deg,omitempty"`          // done when within this; default 2
+	JointMarginDeg    float64 `json:"joint_limit_margin_deg,omitempty"` // stay this far inside joint limits; default 1
+	MaxIterations     int     `json:"max_iterations,omitempty"`         // look/move rounds; default 3
+	MinTargetPoints   int     `json:"min_target_points,omitempty"`      // default 20
+	MaxTargetDistance float64 `json:"max_target_distance_mm,omitempty"` // ignore points farther than this from the camera; default 3000
+}
+
+func (c *CameraAimConfig) imagePoint() (float64, float64) {
+	if len(c.ImagePoint) == 2 {
+		return c.ImagePoint[0], c.ImagePoint[1]
+	}
+	return 0.5, 0.5
+}
+func (c *CameraAimConfig) distanceWeight() float64 { return defaultF(c.DistanceWeight, 1) }
+func (c *CameraAimConfig) tolerance() float64      { return defaultF(c.ToleranceDeg, 2) }
+func (c *CameraAimConfig) jointMargin() float64    { return defaultF(c.JointMarginDeg, 1) }
+func (c *CameraAimConfig) maxTargetDistance() float64 {
+	return defaultF(c.MaxTargetDistance, 3000)
+}
+func (c *CameraAimConfig) maxIterations() int {
+	if c.MaxIterations > 0 {
+		return c.MaxIterations
+	}
+	return 3
+}
+func (c *CameraAimConfig) minTargetPoints() int {
+	if c.MinTargetPoints > 0 {
+		return c.MinTargetPoints
+	}
+	return 20
+}
+
+func (c *CameraAimConfig) Validate(path string) ([]string, []string, error) {
+	if c.Camera == "" {
+		return nil, nil, resource.NewConfigValidationFieldRequiredError(path, "camera")
+	}
+	if c.VisionService == "" {
+		return nil, nil, resource.NewConfigValidationFieldRequiredError(path, "vision_service")
+	}
+	if len(c.Arms) == 0 {
+		return nil, nil, resource.NewConfigValidationFieldRequiredError(path, "arms")
+	}
+	if len(c.ImagePoint) != 0 && len(c.ImagePoint) != 2 {
+		return nil, nil, fmt.Errorf("%s: image_point must be [x, y]", path)
+	}
+	for _, v := range c.ImagePoint {
+		if v < 0 || v > 1 {
+			return nil, nil, fmt.Errorf("%s: image_point values must be between 0 and 1", path)
+		}
+	}
+	deps := []string{c.Camera, c.VisionService, framesystem.PublicServiceName.String()}
+	for _, a := range c.Arms {
+		if a.Name == "" {
+			return nil, nil, fmt.Errorf("%s: every arm needs a name", path)
+		}
+		deps = append(deps, a.Name)
+	}
+	return deps, nil, nil
+}
+
+type CameraAim struct {
+	resource.AlwaysRebuild
+
+	name   resource.Name
+	cfg    *CameraAimConfig
+	logger logging.Logger
+
+	camera camera.Camera
+	vision vision.Service
+	fsSvc  framesystem.Service
+	arms   map[string]arm.Arm
+
+	mu   sync.Mutex
+	busy bool
+	pos  uint32
+	last map[string]interface{}
+}
+
+func newCameraAim(ctx context.Context, deps resource.Dependencies, config resource.Config, logger logging.Logger) (toggleswitch.Switch, error) {
+	conf, err := resource.NativeConfig[*CameraAimConfig](config)
+	if err != nil {
+		return nil, err
+	}
+	ca := &CameraAim{
+		name:   config.ResourceName(),
+		cfg:    conf,
+		logger: logger,
+		arms:   map[string]arm.Arm{},
+		last:   map[string]interface{}{"state": "idle"},
+	}
+	ca.camera, err = camera.FromProvider(deps, conf.Camera)
+	if err != nil {
+		return nil, err
+	}
+	ca.vision, err = vision.FromProvider(deps, conf.VisionService)
+	if err != nil {
+		return nil, err
+	}
+	ca.fsSvc, err = framesystem.FromDependencies(deps)
+	if err != nil {
+		return nil, err
+	}
+	for _, a := range conf.Arms {
+		ca.arms[a.Name], err = arm.FromProvider(deps, a.Name)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return ca, nil
+}
+
+func (ca *CameraAim) Name() resource.Name { return ca.name }
+
+func (ca *CameraAim) Close(ctx context.Context) error { return nil }
+
+func (ca *CameraAim) Status(ctx context.Context) (map[string]interface{}, error) {
+	ca.mu.Lock()
+	defer ca.mu.Unlock()
+	return ca.last, nil
+}
+
+func (ca *CameraAim) GetPosition(ctx context.Context, extra map[string]interface{}) (uint32, error) {
+	ca.mu.Lock()
+	defer ca.mu.Unlock()
+	return ca.pos, nil
+}
+
+func (ca *CameraAim) GetNumberOfPositions(ctx context.Context, extra map[string]interface{}) (uint32, []string, error) {
+	return 2, []string{"idle", "aim"}, nil
+}
+
+// SetPosition(1) aims (synchronously); 0 just resets the position.
+func (ca *CameraAim) SetPosition(ctx context.Context, position uint32, extra map[string]interface{}) error {
+	switch position {
+	case 0:
+		ca.mu.Lock()
+		ca.pos = 0
+		ca.mu.Unlock()
+		return nil
+	case 1:
+		_, err := ca.aim(ctx)
+		return err
+	default:
+		return fmt.Errorf("bad position: %d", position)
+	}
+}
+
+func (ca *CameraAim) DoCommand(ctx context.Context, cmd map[string]interface{}) (map[string]interface{}, error) {
+	switch {
+	case cmd["plan"] == true:
+		p, err := ca.plan(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return p.toMap(), nil
+	case cmd["aim"] == true:
+		return ca.aim(ctx)
+	case cmd["status"] == true:
+		return ca.Status(ctx)
+	}
+	return nil, fmt.Errorf("unknown command %v", cmd)
+}
+
+// aim loops look -> solve -> move until the target is within tolerance or max_iterations runs out.
+func (ca *CameraAim) aim(ctx context.Context) (map[string]interface{}, error) {
+	ca.mu.Lock()
+	if ca.busy {
+		ca.mu.Unlock()
+		return nil, errors.New("aim already running")
+	}
+	ca.busy = true
+	ca.last = map[string]interface{}{"state": "running"}
+	ca.mu.Unlock()
+
+	res := map[string]interface{}{}
+	err := func() error {
+		steps := []map[string]interface{}{}
+		defer func() { res["steps"] = steps }()
+		for i := 0; i < ca.cfg.maxIterations(); i++ {
+			p, err := ca.plan(ctx)
+			if err != nil {
+				return err
+			}
+			steps = append(steps, p.toMap())
+			if p.CurrentErrDeg <= ca.cfg.tolerance() && !p.distanceOff(ca.cfg) {
+				res["done"] = true
+				res["reason"] = "on target"
+				return nil
+			}
+			if !p.improves() {
+				res["done"] = true
+				res["reason"] = "can't get closer to the target view within the joint limits"
+				return nil
+			}
+			if err := ca.move(ctx, p); err != nil {
+				return err
+			}
+		}
+		res["done"] = false
+		res["reason"] = "max iterations"
+		return nil
+	}()
+
+	ca.mu.Lock()
+	ca.busy = false
+	if err == nil {
+		ca.pos = 1
+		res["state"] = "done"
+	} else {
+		res["state"] = "error"
+		res["error"] = err.Error()
+	}
+	ca.last = res
+	ca.mu.Unlock()
+	return res, err
+}
+
+// move moves each arm that changes, in config order.
+func (ca *CameraAim) move(ctx context.Context, p *aimPlan) error {
+	for _, a := range ca.cfg.Arms {
+		j, ok := p.Joints[a.Name]
+		if !ok {
+			continue
+		}
+		if maxJointDeltaDeg(map[string][]float64{a.Name: p.CurrentJoints[a.Name]}, map[string][]float64{a.Name: j}) < 0.1 {
+			continue
+		}
+		if err := ca.arms[a.Name].MoveToJointPositions(ctx, j, nil); err != nil {
+			return fmt.Errorf("moving %s: %w", a.Name, err)
+		}
+	}
+	return nil
+}
+
+type aimPlan struct {
+	TargetWorld    r3.Vector
+	TargetPoints   int
+	Detection      map[string]interface{}
+	CurrentErrDeg  float64
+	CurrentDistMm  float64
+	PlannedErrDeg  float64
+	PlannedDistMm  float64
+	CurrentJoints  map[string][]float64
+	Joints         map[string][]float64
+	CurrentCostVal float64
+	PlannedCostVal float64
+}
+
+func (p *aimPlan) improves() bool {
+	return p.PlannedCostVal < p.CurrentCostVal*0.9 && maxJointDeltaDeg(p.CurrentJoints, p.Joints) > 0.2
+}
+
+func (p *aimPlan) distanceOff(c *CameraAimConfig) bool {
+	return c.DistanceMm > 0 && math.Abs(p.CurrentDistMm-c.DistanceMm) > 25
+}
+
+func maxJointDeltaDeg(a, b map[string][]float64) float64 {
+	m := 0.0
+	for k, bv := range b {
+		av := a[k]
+		for i := range bv {
+			if i < len(av) {
+				m = math.Max(m, math.Abs(bv[i]-av[i])*180/math.Pi)
+			}
+		}
+	}
+	return m
+}
+
+func degsMap(m map[string][]float64) map[string]interface{} {
+	out := map[string]interface{}{}
+	for k, v := range m {
+		d := make([]float64, len(v))
+		for i, x := range v {
+			d[i] = math.Round(x*180/math.Pi*100) / 100
+		}
+		out[k] = d
+	}
+	return out
+}
+
+func (p *aimPlan) toMap() map[string]interface{} {
+	return map[string]interface{}{
+		"target_world":        []float64{p.TargetWorld.X, p.TargetWorld.Y, p.TargetWorld.Z},
+		"target_points":       p.TargetPoints,
+		"detection":           p.Detection,
+		"current_error_deg":   p.CurrentErrDeg,
+		"current_distance_mm": p.CurrentDistMm,
+		"planned_error_deg":   p.PlannedErrDeg,
+		"planned_distance_mm": p.PlannedDistMm,
+		"current_joints_deg":  degsMap(p.CurrentJoints),
+		"planned_joints_deg":  degsMap(p.Joints),
+	}
+}
+
+// plan looks once and solves for joints, without moving anything.
+func (ca *CameraAim) plan(ctx context.Context) (*aimPlan, error) {
+	props, err := ca.camera.Properties(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if props.IntrinsicParams == nil {
+		return nil, errors.New("camera has no intrinsics, so detections can't be turned into 3d points")
+	}
+
+	dets, err := ca.vision.DetectionsFromCamera(ctx, ca.cfg.Camera, nil)
+	if err != nil {
+		return nil, err
+	}
+	best := bestDetection(dets, ca.cfg.Label)
+	if best == nil {
+		return nil, fmt.Errorf("no %q detection from %s", ca.cfg.Label, ca.cfg.VisionService)
+	}
+
+	pc, err := ca.camera.NextPointCloud(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	cropped, err := PCDetectCrop(pc, []objectdetection.Detection{best}, props)
+	if err != nil {
+		return nil, err
+	}
+	targetCam, n := robustCenter(cropped, ca.cfg.maxTargetDistance())
+	if n < ca.cfg.minTargetPoints() {
+		return nil, fmt.Errorf("only %d 3d points in the %q box (need %d)", n, best.Label(), ca.cfg.minTargetPoints())
+	}
+
+	fs, err := framesystem.NewFromService(ctx, ca.fsSvc, nil)
+	if err != nil {
+		return nil, err
+	}
+	inputs, err := ca.fsSvc.CurrentInputs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	li := inputs.ToLinearInputs()
+
+	pcFrame := ca.cfg.Camera
+	if props.DefaultReferenceFrame != "" {
+		pcFrame = props.DefaultReferenceFrame
+	}
+	tw, err := fs.Transform(li, referenceframe.NewPoseInFrame(pcFrame, spatialmath.NewPoseFromPoint(targetCam)), referenceframe.World)
+	if err != nil {
+		return nil, err
+	}
+	target := tw.(*referenceframe.PoseInFrame).Pose().Point()
+
+	u, v := ca.cfg.imagePoint()
+	ip := props.IntrinsicParams
+	ray := r3.Vector{
+		X: (u*float64(ip.Width) - ip.Ppx) / ip.Fx,
+		Y: (v*float64(ip.Height) - ip.Ppy) / ip.Fy,
+		Z: 1,
+	}.Normalize()
+
+	vars, err := aimVars(fs, li, ca.cfg.Arms, ca.cfg.jointMargin())
+	if err != nil {
+		return nil, err
+	}
+	prob := &aimProblem{
+		fs: fs, li: li, cameraFrame: ca.cfg.Camera, target: target, ray: ray,
+		distanceMm: ca.cfg.DistanceMm, distanceWeight: ca.cfg.distanceWeight(), vars: vars,
+	}
+	sol, err := prob.solve()
+	if err != nil {
+		return nil, err
+	}
+
+	bb := best.BoundingBox()
+	sol.TargetPoints = n
+	sol.Detection = map[string]interface{}{
+		"label": best.Label(), "score": best.Score(),
+		"box": []int{bb.Min.X, bb.Min.Y, bb.Max.X, bb.Max.Y},
+	}
+	return sol, nil
+}
+
+func bestDetection(dets []objectdetection.Detection, label string) objectdetection.Detection {
+	var best objectdetection.Detection
+	for _, d := range dets {
+		if label != "" && !strings.EqualFold(d.Label(), label) {
+			continue
+		}
+		if best == nil || d.Score() > best.Score() {
+			best = d
+		}
+	}
+	return best
+}
+
+// robustCenter is the per-axis median of the points within maxDist of the origin (the camera), which
+// ignores the background that leaks into a detection box better than a mean does.
+func robustCenter(pc pointcloud.PointCloud, maxDist float64) (r3.Vector, int) {
+	xs, ys, zs := []float64{}, []float64{}, []float64{}
+	if pc != nil {
+		pc.Iterate(0, 0, func(p r3.Vector, _ pointcloud.Data) bool {
+			if p.Norm() <= maxDist && p.Norm() > 0 {
+				xs, ys, zs = append(xs, p.X), append(ys, p.Y), append(zs, p.Z)
+			}
+			return true
+		})
+	}
+	if len(xs) == 0 {
+		return r3.Vector{}, 0
+	}
+	return r3.Vector{X: median(xs), Y: median(ys), Z: median(zs)}, len(xs)
+}
+
+func median(v []float64) float64 {
+	sort.Float64s(v)
+	n := len(v)
+	if n%2 == 1 {
+		return v[n/2]
+	}
+	return (v[n/2-1] + v[n/2]) / 2
+}
+
+// aimVar is one joint the solver may change.
+type aimVar struct {
+	arm      string
+	idx      int
+	min, max float64
+	weight   float64 // cost per degree² of change
+	start    float64
+}
+
+func aimVars(fs *referenceframe.FrameSystem, li *referenceframe.LinearInputs, arms []CameraAimArm, marginDeg float64) ([]aimVar, error) {
+	margin := marginDeg * math.Pi / 180
+	out := []aimVar{}
+	for _, a := range arms {
+		f := fs.Frame(a.Name)
+		if f == nil {
+			return nil, fmt.Errorf("%s isn't in the frame system", a.Name)
+		}
+		limits := f.DoF()
+		cur := li.Get(a.Name)
+		if len(cur) != len(limits) {
+			return nil, fmt.Errorf("%s has %d inputs but %d joints", a.Name, len(cur), len(limits))
+		}
+		idxs := a.Joints
+		if len(idxs) == 0 {
+			for i := range limits {
+				idxs = append(idxs, i)
+			}
+		}
+		for _, i := range idxs {
+			if i < 0 || i >= len(limits) {
+				return nil, fmt.Errorf("%s has no joint %d", a.Name, i)
+			}
+			lo, hi := limits[i].Min+margin, limits[i].Max-margin
+			if lo > hi {
+				lo, hi = limits[i].Min, limits[i].Max
+			}
+			out = append(out, aimVar{arm: a.Name, idx: i, min: lo, max: hi, weight: defaultF(a.Weight, 0.001), start: cur[i]})
+		}
+	}
+	return out, nil
+}
+
+type aimProblem struct {
+	fs             *referenceframe.FrameSystem
+	li             *referenceframe.LinearInputs
+	cameraFrame    string
+	target         r3.Vector // world
+	ray            r3.Vector // unit, in the camera frame: where the target should be
+	distanceMm     float64
+	distanceWeight float64
+	vars           []aimVar
+}
+
+func (p *aimProblem) inputsFor(x []float64) *referenceframe.LinearInputs {
+	li := p.li.Copy()
+	changed := map[string][]referenceframe.Input{}
+	for i, v := range p.vars {
+		if _, ok := changed[v.arm]; !ok {
+			changed[v.arm] = append([]referenceframe.Input{}, li.Get(v.arm)...)
+		}
+		changed[v.arm][v.idx] = x[i]
+	}
+	for k, v := range changed {
+		li.Put(k, v)
+	}
+	return li
+}
+
+// errors returns the angle (degrees) between the wanted ray and the target, and the camera-target distance.
+func (p *aimProblem) errors(x []float64) (float64, float64, error) {
+	tf, err := p.fs.Transform(p.inputsFor(x), referenceframe.NewPoseInFrame(p.cameraFrame, spatialmath.NewZeroPose()), referenceframe.World)
+	if err != nil {
+		return 0, 0, err
+	}
+	cam := tf.(*referenceframe.PoseInFrame).Pose()
+	rayEnd := spatialmath.Compose(cam, spatialmath.NewPoseFromPoint(p.ray.Mul(1000))).Point()
+	want := rayEnd.Sub(cam.Point())
+	have := p.target.Sub(cam.Point())
+	return want.Angle(have).Degrees(), have.Norm(), nil
+}
+
+func (p *aimProblem) cost(x []float64) (float64, error) {
+	ang, dist, err := p.errors(x)
+	if err != nil {
+		return 0, err
+	}
+	c := ang * ang
+	if p.distanceMm > 0 {
+		d := (dist - p.distanceMm) / 10
+		c += p.distanceWeight * d * d
+	}
+	for i, v := range p.vars {
+		d := (x[i] - v.start) * 180 / math.Pi
+		c += v.weight * d * d
+	}
+	return c, nil
+}
+
+// solve runs a bounded pattern search from the current joints.
+func (p *aimProblem) solve() (*aimPlan, error) {
+	x := make([]float64, len(p.vars))
+	for i, v := range p.vars {
+		x[i] = math.Max(v.min, math.Min(v.max, v.start))
+	}
+	start := append([]float64{}, x...)
+	startNoClamp := make([]float64, len(p.vars))
+	for i, v := range p.vars {
+		startNoClamp[i] = v.start
+	}
+
+	best, err := p.cost(x)
+	if err != nil {
+		return nil, err
+	}
+	for step := 10 * math.Pi / 180; step > 0.02*math.Pi/180; step /= 2 {
+		for improved := true; improved; {
+			improved = false
+			for i, v := range p.vars {
+				for _, dir := range []float64{1, -1} {
+					old := x[i]
+					x[i] = math.Max(v.min, math.Min(v.max, old+dir*step))
+					if x[i] == old {
+						continue
+					}
+					c, err := p.cost(x)
+					if err != nil {
+						return nil, err
+					}
+					if c < best-1e-9 {
+						best = c
+						improved = true
+					} else {
+						x[i] = old
+					}
+				}
+			}
+		}
+	}
+
+	plan := &aimPlan{TargetWorld: p.target, PlannedCostVal: best}
+	plan.CurrentErrDeg, plan.CurrentDistMm, err = p.errors(startNoClamp)
+	if err != nil {
+		return nil, err
+	}
+	plan.CurrentCostVal, err = p.cost(start)
+	if err != nil {
+		return nil, err
+	}
+	plan.PlannedErrDeg, plan.PlannedDistMm, err = p.errors(x)
+	if err != nil {
+		return nil, err
+	}
+	plan.CurrentJoints = map[string][]float64{}
+	plan.Joints = map[string][]float64{}
+	planned := p.inputsFor(x)
+	for _, v := range p.vars {
+		if _, ok := plan.Joints[v.arm]; ok {
+			continue
+		}
+		plan.CurrentJoints[v.arm] = append([]float64{}, p.li.Get(v.arm)...)
+		plan.Joints[v.arm] = append([]float64{}, planned.Get(v.arm)...)
+	}
+	return plan, nil
+}

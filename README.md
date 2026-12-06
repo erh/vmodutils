@@ -15,10 +15,11 @@ The `erh:vmodutils` module bundles a few utility models for arm-based automation
 7. **`erh:vmodutils:arm-position-saver`** — A switch that records the current arm pose into module config and later moves the arm back to it.
 8. **`erh:vmodutils:multi-arm-position-switch`** — A switch that moves an arm between a configured list of joint positions, one per switch index.
 9. **`erh:vmodutils:base-approach`** — A switch that drives a base toward a detected object (e.g. a table) until it is as close as it can safely get, watching a set of lidars and cameras for obstacles.
-10. **`erh:vmodutils:obstacle`** — A gripper that doesn't grip — it just publishes a set of static `Geometries` so the motion service can avoid them.
-11. **`erh:vmodutils:obstacle-open-box`** — A gripper that publishes the five faces of an open-top box as obstacle geometries, and can drive an arm to the box opening.
-12. **`erh:vmodutils:calibration-checker`** — A sensor that compares world-frame positions of a shared AprilTag across two or more pose trackers to detect arm/camera drift.
-13. **`erh:vmodutils:session-capture`** — A sensor wired into the data manager's `capture_control_sensor` that toggles capture on/off for a list of components and tags clips with a session id.
+10. **`erh:vmodutils:camera-aim`** — A switch that moves chosen joints (e.g. head and waist) so a detected object lands at a chosen spot in a camera's image.
+11. **`erh:vmodutils:obstacle`** — A gripper that doesn't grip — it just publishes a set of static `Geometries` so the motion service can avoid them.
+12. **`erh:vmodutils:obstacle-open-box`** — A gripper that publishes the five faces of an open-top box as obstacle geometries, and can drive an arm to the box opening.
+13. **`erh:vmodutils:calibration-checker`** — A sensor that compares world-frame positions of a shared AprilTag across two or more pose trackers to detect arm/camera drift.
+14. **`erh:vmodutils:session-capture`** — A sensor wired into the data manager's `capture_control_sensor` that toggles capture on/off for a list of components and tags clips with a session id.
 
 It also ships one **Viam application**:
 
@@ -416,6 +417,54 @@ Positions: `0` = stop, `1` = approach. Setting `1` starts the approach in the ba
 - `{"approach": true}` — run a whole approach and return when it finishes.
 - `{"start": true}` / `{"stop": true}` — same as setting position 1 / 0.
 - `{"status": true}` — result of the last approach (`state`, `reason`, `moved_mm`, `spun_deg`, `clearance_mm`, ...).
+
+---
+
+## Model: `erh:vmodutils:camera-aim`
+
+A switch that moves some joints (for example a robot's head, and its waist if needed) so that an object a vision service detects lands at a chosen spot in a camera's image, optionally at a chosen distance from the camera. Position 1 aims (and returns when done). Position 0 does nothing but reset the position.
+
+How it works:
+
+1. Takes the highest-scoring 2D detection labeled `label` from `vision_service` on `camera`, crops the camera's point cloud to its box, and takes the per-axis median as the target's 3D center (needs camera intrinsics).
+2. Solves for the joint values numerically through the frame system: only the listed joints of the listed arms change, within their limits, minimizing the angle between the target and the ray through `image_point`, plus the distance error when `distance_mm` is set, plus a small cost per degree of joint motion (`weight`). Nothing about the robot is hard-coded; joint directions come from the kinematics.
+3. Moves each arm that changes with `MoveToJointPositions`, in the order listed, then looks again. Repeats up to `max_iterations` times, stopping when within `tolerance_deg` or when the joint limits don't allow a better view.
+
+### Configuration
+
+```json
+{
+  "camera": "camera-forehead",
+  "vision_service": "chess-board-finder",
+  "label": "chess-board",
+  "arms": [
+    {"name": "body", "joints": [2], "weight": 0.01},
+    {"name": "head", "joints": [0, 2]}
+  ],
+  "image_point": [0.5, 0.5]
+}
+```
+
+| Name                     | Type     | Required | Description |
+|--------------------------|----------|----------|-------------|
+| `camera`                 | string   | Yes      | Camera to aim. Must be in the frame system, downstream of the arms. |
+| `vision_service`         | string   | Yes      | Vision service returning 2D detections on `camera`. |
+| `label`                  | string   | No       | Detection label to aim at. Empty means the highest-scoring detection. |
+| `arms`                   | object[] | Yes      | Arms the aim may move, in move order. `name`; `joints` = joint indexes it may change (all if empty); `weight` = cost of 1° of motion in squared degrees of aim error (default 0.001; raise it to keep an arm still unless needed). |
+| `image_point`            | [x, y]   | No       | Where the target's center should land, as fractions of image width and height. Default [0.5, 0.5]. |
+| `distance_mm`            | number   | No       | Wanted camera-to-target distance. Unset means don't care. |
+| `distance_weight`        | number   | No       | Cost of 10 mm of distance error, in squared degrees. Default 1. |
+| `tolerance_deg`          | number   | No       | Done when the target is within this of `image_point`. Default 2. |
+| `joint_limit_margin_deg` | number   | No       | Stay this far inside joint limits. Default 1. |
+| `max_iterations`         | number   | No       | Most look/move rounds per aim. Default 3. |
+| `min_target_points`      | number   | No       | Fewest 3D points in the box that count as seeing it. Default 20. |
+| `max_target_distance_mm` | number   | No       | Ignore box points farther than this from the camera. Default 3000. |
+
+### DoCommand
+
+- `{"plan": true}` — look once and return the target's world position, the current and planned aim error and distance, and current and planned joints (degrees), without moving.
+- `{"aim": true}` — same as setting position 1; returns each round's plan.
+- `{"status": true}` — result of the last aim.
 
 ---
 

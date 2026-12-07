@@ -373,7 +373,7 @@ func (ba *BaseApproach) DoCommand(ctx context.Context, cmd map[string]interface{
 		if err != nil {
 			return nil, err
 		}
-		step, _, err := ba.look(ctx, fp, false)
+		step, _, err := ba.look(ctx, fp, false, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -400,6 +400,7 @@ func (ba *BaseApproach) approach(ctx context.Context) (map[string]interface{}, e
 	}
 
 	movedMm, spunDeg := 0.0, 0.0
+	sweptMm := 0.0 // straight distance driven since the last spin; see planApproachStep
 	seenTarget := false
 	var step approachStep
 	for i := 0; i < ba.cfg.maxIterations(); i++ {
@@ -408,7 +409,7 @@ func (ba *BaseApproach) approach(ctx context.Context) (map[string]interface{}, e
 		}
 
 		var seen bool
-		step, seen, err = ba.look(ctx, fp, seenTarget)
+		step, seen, err = ba.look(ctx, fp, seenTarget, sweptMm)
 		if err != nil {
 			return map[string]interface{}{"moved_mm": movedMm, "spun_deg": spunDeg}, err
 		}
@@ -423,6 +424,7 @@ func (ba *BaseApproach) approach(ctx context.Context) (map[string]interface{}, e
 				return map[string]interface{}{"moved_mm": movedMm, "spun_deg": spunDeg}, err
 			}
 			spunDeg += step.SpinDeg
+			sweptMm = 0
 			continue
 		}
 		if step.MoveMm > 0 {
@@ -430,6 +432,7 @@ func (ba *BaseApproach) approach(ctx context.Context) (map[string]interface{}, e
 				return map[string]interface{}{"moved_mm": movedMm, "spun_deg": spunDeg}, err
 			}
 			movedMm += step.MoveMm
+			sweptMm += step.MoveMm
 		}
 	}
 
@@ -445,7 +448,7 @@ func (ba *BaseApproach) approach(ctx context.Context) (map[string]interface{}, e
 }
 
 // look gathers the target and obstacle points and decides on the next step.
-func (ba *BaseApproach) look(ctx context.Context, fp Footprint, seenBefore bool) (approachStep, bool, error) {
+func (ba *BaseApproach) look(ctx context.Context, fp Footprint, seenBefore bool, sweptMm float64) (approachStep, bool, error) {
 	self, err := ba.selfGeometries(ctx)
 	if err != nil {
 		ba.logger.Warnf("not filtering robot self points: %v", err)
@@ -478,7 +481,7 @@ func (ba *BaseApproach) look(ctx context.Context, fp Footprint, seenBefore bool)
 		}
 	}
 
-	step := planApproachStep(ba.cfg, fp, body, target, obstacles)
+	step := planApproachStep(ba.cfg, fp, body, sweptMm, target, obstacles)
 	step.ClearanceBySource = perSource
 	step.Footprint = fp
 	step.Body = body
@@ -901,7 +904,15 @@ func (s approachStep) toMap() map[string]interface{} {
 
 // planApproachStep decides what to do next. All points are (forward, left, up) in the base frame, already
 // height filtered. target may be empty if the target isn't currently visible; obstacles should include it.
-func planApproachStep(cfg *BaseApproachConfig, fp Footprint, body []bodySlab, target, obstacles []r3.Vector) approachStep {
+// planApproachStep decides the next step from the target and obstacle points (forward, left, up in the base
+// frame). sweptMm is how far the base has driven straight ahead since the approach started or last spun.
+//
+// Points inside the footprint's outline are the robot seeing itself, with one exception under body_profile:
+// above the base, a point in the strip the base front has just driven into (the last sweptMm of the
+// footprint) can be something real the base slid under, such as a table top, and still counts against
+// the parts of the robot above the base. Farther back over the base it can only be the robot, including
+// parts that have no frame geometry.
+func planApproachStep(cfg *BaseApproachConfig, fp Footprint, body []bodySlab, sweptMm float64, target, obstacles []r3.Vector) approachStep {
 	if len(body) == 0 {
 		body = []bodySlab{columnSlab(fp)}
 	}
@@ -910,7 +921,7 @@ func planApproachStep(cfg *BaseApproachConfig, fp Footprint, body []bodySlab, ta
 	hMargin := cfg.heightMargin()
 
 	for _, p := range obstacles {
-		if fp.contains(p) && body[0].atHeight(p.Z, hMargin) {
+		if fp.contains(p) && (body[0].atHeight(p.Z, hMargin) || p.X <= fp.Front-sweptMm) {
 			continue // the robot seeing itself
 		}
 		for _, b := range body {

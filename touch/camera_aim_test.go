@@ -105,3 +105,39 @@ func TestCameraAimViewDirection(t *testing.T) {
 	test.That(t, plan.Joints["tilt"][0], test.ShouldBeGreaterThan, aimOnly)
 	test.That(t, plan.PlannedViewDeg, test.ShouldBeLessThan, plan.CurrentViewDeg)
 }
+
+func TestCameraAimKeepClear(t *testing.T) {
+	target := r3.Vector{X: 1000, Z: -300}
+	mk := func() *aimProblem {
+		p := panTiltProblem(t, target, []CameraAimArm{{Name: "pan"}, {Name: "tilt"}})
+		// a long "hand" sticking forward from the tilt joint: tilting down to see the target dips it
+		// into the target's box
+		hand, err := referenceframe.NewStaticFrame("hand", spatialmath.NewPoseFromPoint(r3.Vector{X: 900}))
+		test.That(t, err, test.ShouldBeNil)
+		test.That(t, p.fs.AddFrame(hand, p.fs.Frame("tilt")), test.ShouldBeNil)
+		p.box = &aimBox{min: r3.Vector{X: 700, Y: -200, Z: -400}, max: r3.Vector{X: 1200, Y: 200, Z: -280}}
+		p.keep = []keepClearFrame{{name: "hand", local: []r3.Vector{{}}}}
+		p.clearanceMm = 100
+		return p
+	}
+
+	box := &aimBox{min: r3.Vector{X: 0, Y: 0, Z: 0}, max: r3.Vector{X: 10, Y: 10, Z: 10}}
+	test.That(t, box.clearance(r3.Vector{X: 5, Y: 5, Z: 30}), test.ShouldAlmostEqual, 20)
+	test.That(t, box.clearance(r3.Vector{X: 5, Y: 5, Z: 5}), test.ShouldAlmostEqual, -5)
+	test.That(t, box.clearance(r3.Vector{X: 25, Y: 5, Z: 0}), test.ShouldAlmostEqual, 15)
+
+	// without the penalty the aim alone would dip the hand: flagged unsafe
+	p := mk()
+	p.clearanceMm = 0
+	plan, err := p.solve()
+	test.That(t, err, test.ShouldBeNil)
+	plan.NeedClearanceMm = 100
+	test.That(t, plan.unsafe(), test.ShouldBeTrue)
+	dipped := plan.PlannedClearanceMm
+
+	// with it, the solver gives up some aim to keep the hand up
+	plan, err = mk().solve()
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, plan.PlannedClearanceMm, test.ShouldBeGreaterThan, dipped)
+	test.That(t, plan.PlannedClearanceMm, test.ShouldBeGreaterThan, 90)
+}

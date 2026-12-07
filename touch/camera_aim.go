@@ -74,6 +74,12 @@ type CameraAimConfig struct {
 	// ViewWeight is the cost of one degree of view direction error, in squared degrees of aim error. Default 1.
 	ViewWeight float64 `json:"view_weight,omitempty"`
 
+	// KeepClear lists frames (e.g. grippers) that must stay at least ClearanceMm above the target's 3D
+	// box, and that far outside it sideways. Plans that break this are steered away from, and refused
+	// if they still break it.
+	KeepClear   []string `json:"keep_clear,omitempty"`
+	ClearanceMm float64  `json:"clearance_mm,omitempty"` // default 100
+
 	ToleranceDeg      float64 `json:"tolerance_deg,omitempty"`          // done when within this; default 2
 	JointMarginDeg    float64 `json:"joint_limit_margin_deg,omitempty"` // stay this far inside joint limits; default 1
 	MaxIterations     int     `json:"max_iterations,omitempty"`         // look/move rounds; default 3
@@ -89,6 +95,7 @@ func (c *CameraAimConfig) imagePoint() (float64, float64) {
 }
 func (c *CameraAimConfig) distanceWeight() float64 { return defaultF(c.DistanceWeight, 1) }
 func (c *CameraAimConfig) viewWeight() float64     { return defaultF(c.ViewWeight, 1) }
+func (c *CameraAimConfig) clearance() float64      { return defaultF(c.ClearanceMm, 100) }
 func (c *CameraAimConfig) targetCamera() string {
 	if c.TargetCamera != "" {
 		return c.TargetCamera
@@ -281,6 +288,10 @@ func (ca *CameraAim) aim(ctx context.Context) (map[string]interface{}, error) {
 				res["reason"] = "on target"
 				return nil
 			}
+			if p.unsafe() {
+				return fmt.Errorf("refusing to move: planned pose puts %s %.0f mm from the target (need %.0f)",
+					p.ClosestFrame, p.PlannedClearanceMm, ca.cfg.clearance())
+			}
 			if !p.improves() {
 				res["done"] = true
 				res["reason"] = "can't get closer to the target view within the joint limits"
@@ -334,12 +345,21 @@ type aimPlan struct {
 	CurrentDistMm  float64
 	CurrentViewDeg float64
 	PlannedViewDeg float64
-	PlannedErrDeg  float64
-	PlannedDistMm  float64
-	CurrentJoints  map[string][]float64
-	Joints         map[string][]float64
-	CurrentCostVal float64
-	PlannedCostVal float64
+	// clearance of the keep_clear frames from the target box (math.Inf(1) when not checked)
+	CurrentClearanceMm float64
+	PlannedClearanceMm float64
+	ClosestFrame       string
+	NeedClearanceMm    float64
+	PlannedErrDeg      float64
+	PlannedDistMm      float64
+	CurrentJoints      map[string][]float64
+	Joints             map[string][]float64
+	CurrentCostVal     float64
+	PlannedCostVal     float64
+}
+
+func (p *aimPlan) unsafe() bool {
+	return p.PlannedClearanceMm < p.NeedClearanceMm
 }
 
 func (p *aimPlan) improves() bool {
@@ -377,17 +397,21 @@ func degsMap(m map[string][]float64) map[string]interface{} {
 
 func (p *aimPlan) toMap() map[string]interface{} {
 	return map[string]interface{}{
-		"target_world":        []float64{p.TargetWorld.X, p.TargetWorld.Y, p.TargetWorld.Z},
-		"target_points":       p.TargetPoints,
-		"detection":           p.Detection,
-		"current_error_deg":   p.CurrentErrDeg,
-		"current_distance_mm": p.CurrentDistMm,
-		"planned_error_deg":   p.PlannedErrDeg,
-		"planned_distance_mm": p.PlannedDistMm,
-		"current_joints_deg":  degsMap(p.CurrentJoints),
-		"planned_joints_deg":  degsMap(p.Joints),
-		"current_view_deg":    p.CurrentViewDeg,
-		"planned_view_deg":    p.PlannedViewDeg,
+		"target_world":         []float64{p.TargetWorld.X, p.TargetWorld.Y, p.TargetWorld.Z},
+		"target_points":        p.TargetPoints,
+		"detection":            p.Detection,
+		"current_error_deg":    p.CurrentErrDeg,
+		"current_distance_mm":  p.CurrentDistMm,
+		"planned_error_deg":    p.PlannedErrDeg,
+		"planned_distance_mm":  p.PlannedDistMm,
+		"current_joints_deg":   degsMap(p.CurrentJoints),
+		"planned_joints_deg":   degsMap(p.Joints),
+		"current_view_deg":     p.CurrentViewDeg,
+		"current_clearance_mm": finiteOrNil(p.CurrentClearanceMm),
+		"planned_clearance_mm": finiteOrNil(p.PlannedClearanceMm),
+		"closest_frame":        p.ClosestFrame,
+		"safe":                 !p.unsafe(),
+		"planned_view_deg":     p.PlannedViewDeg,
 	}
 }
 
@@ -443,6 +467,19 @@ func (ca *CameraAim) plan(ctx context.Context) (*aimPlan, error) {
 	}
 	target := tw.(*referenceframe.PoseInFrame).Pose().Point()
 
+	var box *aimBox
+	var keep []keepClearFrame
+	if len(ca.cfg.KeepClear) > 0 {
+		box, err = targetBox(fs, li, cropped, pcFrame, targetCam, ca.cfg.maxTargetDistance())
+		if err != nil {
+			return nil, err
+		}
+		keep, err = keepClearFrames(fs, li, ca.cfg.KeepClear)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	// the ray through image_point of the aimed camera (its optical axis if it has no intrinsics)
 	ray := r3.Vector{Z: 1}
 	aimProps := props
@@ -473,6 +510,7 @@ func (ca *CameraAim) plan(ctx context.Context) (*aimPlan, error) {
 		fs: fs, li: li, cameraFrame: ca.cfg.Camera, target: target, ray: ray,
 		distanceMm: ca.cfg.DistanceMm, distanceWeight: ca.cfg.distanceWeight(), vars: vars,
 		viewDir: viewDir, viewWeight: ca.cfg.viewWeight(),
+		box: box, keep: keep, clearanceMm: ca.cfg.clearance(),
 	}
 	sol, err := prob.solve()
 	if err != nil {
@@ -581,6 +619,114 @@ type aimProblem struct {
 	viewDir        r3.Vector // world; zero means don't care
 	viewWeight     float64
 	vars           []aimVar
+
+	box         *aimBox // target box in world; nil means no keep-clear check
+	keep        []keepClearFrame
+	clearanceMm float64
+}
+
+// aimBox is an axis-aligned box in the world frame.
+type aimBox struct{ min, max r3.Vector }
+
+// clearance is how far p is outside the box: the distance above its top when p is over it, else the
+// horizontal distance to it (so a point beside the box but below its top still counts as clear only
+// that far).
+func (b *aimBox) clearance(p r3.Vector) float64 {
+	dx := math.Max(0, math.Max(b.min.X-p.X, p.X-b.max.X))
+	dy := math.Max(0, math.Max(b.min.Y-p.Y, p.Y-b.max.Y))
+	side := math.Hypot(dx, dy)
+	above := p.Z - b.max.Z
+	if side == 0 {
+		return above
+	}
+	if above > 0 {
+		return math.Hypot(side, above)
+	}
+	return side
+}
+
+type keepClearFrame struct {
+	name  string
+	local []r3.Vector // points of its geometry (and its origin) in its own frame
+}
+
+// targetBox is the world box of the target points, extended up to cover pieces etc. sitting on it.
+func targetBox(fs *referenceframe.FrameSystem, li *referenceframe.LinearInputs, pc pointcloud.PointCloud, frame string, center r3.Vector, maxDist float64) (*aimBox, error) {
+	tf, err := fs.Transform(li, referenceframe.NewPoseInFrame(frame, spatialmath.NewZeroPose()), referenceframe.World)
+	if err != nil {
+		return nil, err
+	}
+	camPose := tf.(*referenceframe.PoseInFrame).Pose()
+	box := &aimBox{
+		min: r3.Vector{X: math.Inf(1), Y: math.Inf(1), Z: math.Inf(1)},
+		max: r3.Vector{X: math.Inf(-1), Y: math.Inf(-1), Z: math.Inf(-1)},
+	}
+	n := 0
+	pc.Iterate(0, 0, func(p r3.Vector, _ pointcloud.Data) bool {
+		// skip background far behind the target's center
+		if p.Norm() == 0 || p.Norm() > maxDist || p.Norm() > center.Norm()+500 {
+			return true
+		}
+		w := spatialmath.Compose(camPose, spatialmath.NewPoseFromPoint(p)).Point()
+		box.min = r3.Vector{X: math.Min(box.min.X, w.X), Y: math.Min(box.min.Y, w.Y), Z: math.Min(box.min.Z, w.Z)}
+		box.max = r3.Vector{X: math.Max(box.max.X, w.X), Y: math.Max(box.max.Y, w.Y), Z: math.Max(box.max.Z, w.Z)}
+		n++
+		return true
+	})
+	if n == 0 {
+		return nil, errors.New("no target points for the keep-clear box")
+	}
+	return box, nil
+}
+
+func keepClearFrames(fs *referenceframe.FrameSystem, li *referenceframe.LinearInputs, names []string) ([]keepClearFrame, error) {
+	gifs, err := referenceframe.FrameSystemGeometriesLinearInputs(fs, li)
+	if err != nil {
+		return nil, err
+	}
+	out := []keepClearFrame{}
+	for _, name := range names {
+		if fs.Frame(name) == nil {
+			return nil, fmt.Errorf("keep_clear frame %q isn't in the frame system", name)
+		}
+		k := keepClearFrame{name: name, local: []r3.Vector{{}}}
+		for gname, gif := range gifs {
+			if gif == nil || (gname != name && !strings.HasPrefix(gname, name+"_") && !strings.HasPrefix(gname, name+":")) {
+				continue
+			}
+			tf, err := fs.Transform(li, gif, name)
+			if err != nil {
+				return nil, err
+			}
+			for _, g := range tf.(*referenceframe.GeometriesInFrame).Geometries() {
+				k.local = append(k.local, g.ToPoints(20)...)
+			}
+		}
+		out = append(out, k)
+	}
+	return out, nil
+}
+
+// clearance is the smallest clearance of any keep-clear point from the target box, and whose it is.
+func (p *aimProblem) clearance(li *referenceframe.LinearInputs) (float64, string, error) {
+	best, who := math.Inf(1), ""
+	if p.box == nil {
+		return best, who, nil
+	}
+	for _, k := range p.keep {
+		tf, err := p.fs.Transform(li, referenceframe.NewPoseInFrame(k.name, spatialmath.NewZeroPose()), referenceframe.World)
+		if err != nil {
+			return 0, "", err
+		}
+		pose := tf.(*referenceframe.PoseInFrame).Pose()
+		for _, l := range k.local {
+			c := p.box.clearance(spatialmath.Compose(pose, spatialmath.NewPoseFromPoint(l)).Point())
+			if c < best {
+				best, who = c, k.name
+			}
+		}
+	}
+	return best, who, nil
 }
 
 func (p *aimProblem) inputsFor(x []float64) *referenceframe.LinearInputs {
@@ -623,6 +769,15 @@ func (p *aimProblem) cost(x []float64) (float64, error) {
 		return 0, err
 	}
 	c := ang*ang + p.viewWeight*view*view
+	if p.box != nil {
+		cl, _, err := p.clearance(p.inputsFor(x))
+		if err != nil {
+			return 0, err
+		}
+		if short := p.clearanceMm - cl; short > 0 {
+			c += 10 * short * short // 10 mm short costs as much as 31.6 degrees of aim error
+		}
+	}
 	if p.distanceMm > 0 {
 		d := (dist - p.distanceMm) / 10
 		c += p.distanceWeight * d * d
@@ -675,7 +830,10 @@ func (p *aimProblem) solve() (*aimPlan, error) {
 		}
 	}
 
-	plan := &aimPlan{TargetWorld: p.target, PlannedCostVal: best}
+	plan := &aimPlan{TargetWorld: p.target, PlannedCostVal: best, NeedClearanceMm: math.Inf(-1)}
+	if p.box != nil {
+		plan.NeedClearanceMm = p.clearanceMm
+	}
 	plan.CurrentErrDeg, plan.CurrentDistMm, plan.CurrentViewDeg, err = p.errors(startNoClamp)
 	if err != nil {
 		return nil, err
@@ -685,6 +843,14 @@ func (p *aimProblem) solve() (*aimPlan, error) {
 		return nil, err
 	}
 	plan.PlannedErrDeg, plan.PlannedDistMm, plan.PlannedViewDeg, err = p.errors(x)
+	if err != nil {
+		return nil, err
+	}
+	plan.CurrentClearanceMm, _, err = p.clearance(p.inputsFor(startNoClamp))
+	if err != nil {
+		return nil, err
+	}
+	plan.PlannedClearanceMm, plan.ClosestFrame, err = p.clearance(p.inputsFor(x))
 	if err != nil {
 		return nil, err
 	}

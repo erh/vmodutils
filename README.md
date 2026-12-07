@@ -457,6 +457,8 @@ How it works:
 | `distance_weight`        | number   | No       | Cost of 10 mm of distance error, in squared degrees. Default 1. |
 | `view_direction`         | [x, y, z] | No      | Wanted direction of the camera's optical axis in the world frame, e.g. [0, 0, -1] to look straight down. |
 | `view_weight`            | number   | No       | Cost of 1° of view direction error, in squared degrees. Default 1. |
+| `keep_clear`             | string[] | No       | Frames (e.g. grippers) that must stay `clearance_mm` above, or beside, the target's 3D box (its detection's points, which include anything sitting on it). The solver steers away from breaking it, and the aim refuses to move if the plan still breaks it. |
+| `clearance_mm`           | number   | No       | Clearance for `keep_clear`. Default 100. |
 | `tolerance_deg`          | number   | No       | Done when the target is within this of `image_point`. Default 2. |
 | `joint_limit_margin_deg` | number   | No       | Stay this far inside joint limits. Default 1. |
 | `max_iterations`         | number   | No       | Most look/move rounds per aim. Default 3. |
@@ -465,7 +467,7 @@ How it works:
 
 ### DoCommand
 
-- `{"plan": true}` — look once and return the target's world position, the current and planned aim error and distance, and current and planned joints (degrees), without moving.
+- `{"plan": true}` — look once and return the target's world position, the current and planned aim error and distance, keep-clear clearance (`planned_clearance_mm`, `closest_frame`, `safe`), and current and planned joints (degrees), without moving.
 - `{"aim": true}` — same as setting position 1; returns each round's plan.
 - `{"status": true}` — result of the last aim.
 

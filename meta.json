@@ -86,6 +86,12 @@
         "short_description": "moves chosen joints (e.g. head and waist) so a detected object is centered in a camera"
     },
     {
+        "api": "rdk:service:motion",
+        "model": "erh:vmodutils:motion-with-obstacles",
+        "markdown_link": "README.md#model-erhvmodutilsmotion-with-obstacles",
+        "short_description": "motion service that wraps another and adds what its cameras see as obstacles to every Move"
+    },
+    {
         "api": "rdk:component:sensor",
         "model": "erh:vmodutils:calibration-checker",
         "markdown_link": "README.md#model-erhvmodutilscalibration-checker",

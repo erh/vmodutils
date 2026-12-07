@@ -16,10 +16,11 @@ The `erh:vmodutils` module bundles a few utility models for arm-based automation
 8. **`erh:vmodutils:multi-arm-position-switch`** — A switch that moves an arm between a configured list of joint positions, one per switch index.
 9. **`erh:vmodutils:base-approach`** — A switch that drives a base toward a detected object (e.g. a table) until it is as close as it can safely get, watching a set of lidars and cameras for obstacles.
 10. **`erh:vmodutils:camera-aim`** — A switch that moves chosen joints (e.g. head and waist) so a detected object lands at a chosen spot in a camera's image.
-11. **`erh:vmodutils:obstacle`** — A gripper that doesn't grip — it just publishes a set of static `Geometries` so the motion service can avoid them.
-12. **`erh:vmodutils:obstacle-open-box`** — A gripper that publishes the five faces of an open-top box as obstacle geometries, and can drive an arm to the box opening.
-13. **`erh:vmodutils:calibration-checker`** — A sensor that compares world-frame positions of a shared AprilTag across two or more pose trackers to detect arm/camera drift.
-14. **`erh:vmodutils:session-capture`** — A sensor wired into the data manager's `capture_control_sensor` that toggles capture on/off for a list of components and tags clips with a session id.
+11. **`erh:vmodutils:motion-with-obstacles`** — A motion service that wraps another (default `builtin`) and, on every `Move`, adds what its cameras currently see as obstacles, minus the robot itself and the spot being picked from or placed on.
+12. **`erh:vmodutils:obstacle`** — A gripper that doesn't grip — it just publishes a set of static `Geometries` so the motion service can avoid them.
+13. **`erh:vmodutils:obstacle-open-box`** — A gripper that publishes the five faces of an open-top box as obstacle geometries, and can drive an arm to the box opening.
+14. **`erh:vmodutils:calibration-checker`** — A sensor that compares world-frame positions of a shared AprilTag across two or more pose trackers to detect arm/camera drift.
+15. **`erh:vmodutils:session-capture`** — A sensor wired into the data manager's `capture_control_sensor` that toggles capture on/off for a list of components and tags clips with a session id.
 
 It also ships one **Viam application**:
 
@@ -474,6 +475,46 @@ How it works:
 - `{"status": true}` — result of the last aim.
 
 ---
+
+## Model: `erh:vmodutils:motion-with-obstacles`
+
+A motion service that forwards everything to another motion service, and on each `Move` adds what its cameras see right now to the request's world state. Callers use it by name instead of `builtin`.
+
+Each move:
+
+1. Reads a point cloud from every camera and puts it in the world frame.
+2. Drops points below `min_z_mm` (the floor), farther than `max_distance_mm` from the moving component, within `self_margin_mm` of any robot geometry in the frame system (arms, grippers, held parts), and inside a vertical column of radius `keep_out_radius_mm` around where the component is now and where it's going (so the piece being grabbed and the square under it aren't obstacles).
+3. Bins what's left into `voxel_mm` cells. Each cell becomes a box `voxel_mm` across and only as tall as its points (plus 5 mm each way), so a flat table or board is a thin slab. A cell needs `min_points` points; past `max_obstacles` the fullest are kept.
+4. Adds the boxes as world-frame box obstacles next to any the caller passed, and calls the wrapped service.
+
+Pass extra `{"camera_obstacles": false}` to skip it for one move.
+
+```json
+{
+  "name": "motion-safe",
+  "api": "rdk:service:motion",
+  "model": "erh:vmodutils:motion-with-obstacles",
+  "attributes": {
+    "cameras": ["camera-forehead"],
+    "voxel_mm": 40,
+    "keep_out_radius_mm": 50
+  }
+}
+```
+
+| Attribute | Default | Description |
+|---|---|---|
+| `motion` | `builtin` | Motion service that does the planning. |
+| `cameras` | required | Point cloud cameras. |
+| `voxel_mm` | 40 | Obstacle box width. |
+| `min_points` | 5 | Points a cell needs to count. |
+| `min_z_mm` | 30 | Points below this world z are ignored. |
+| `self_margin_mm` | 50 | Points this close to the robot's own geometry are ignored. |
+| `keep_out_radius_mm` | 50 | Radius of the columns at the start and goal. |
+| `max_distance_mm` | 1200 | Points farther than this from the moving component are ignored. |
+| `max_obstacles` | 400 | Most boxes added per move. |
+
+DoCommand `{"obstacles": "<component>"}` returns what a move of that component would avoid right now (keep-out column at its current spot only): counts of dropped points by reason, `count`, and the box `centers` in world mm. Other DoCommands go to the wrapped service.
 
 ## Model: `erh:vmodutils:obstacle`
 

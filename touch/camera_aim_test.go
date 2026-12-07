@@ -89,3 +89,19 @@ func TestCameraAimValidate(t *testing.T) {
 	_, _, err = c.Validate("p")
 	test.That(t, err, test.ShouldNotBeNil)
 }
+
+func TestCameraAimViewDirection(t *testing.T) {
+	// target straight ahead and below; asking to look straight down tilts past the target
+	p := panTiltProblem(t, r3.Vector{X: 1000, Z: -300}, []CameraAimArm{{Name: "pan"}, {Name: "tilt"}})
+	plan, err := p.solve()
+	test.That(t, err, test.ShouldBeNil)
+	aimOnly := plan.Joints["tilt"][0]
+
+	p = panTiltProblem(t, r3.Vector{X: 1000, Z: -300}, []CameraAimArm{{Name: "pan"}, {Name: "tilt"}})
+	p.viewDir = r3.Vector{Z: -1}
+	p.viewWeight = 1
+	plan, err = p.solve()
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, plan.Joints["tilt"][0], test.ShouldBeGreaterThan, aimOnly)
+	test.That(t, plan.PlannedViewDeg, test.ShouldBeLessThan, plan.CurrentViewDeg)
+}

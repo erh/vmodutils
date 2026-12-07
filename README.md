@@ -448,12 +448,15 @@ How it works:
 | Name                     | Type     | Required | Description |
 |--------------------------|----------|----------|-------------|
 | `camera`                 | string   | Yes      | Camera to aim. Must be in the frame system, downstream of the arms. |
-| `vision_service`         | string   | Yes      | Vision service returning 2D detections on `camera`. |
+| `vision_service`         | string   | Yes      | Vision service returning 2D detections on `camera` (or `target_camera`). |
+| `target_camera`          | string   | No       | Camera that finds the target, if not `camera`; e.g. the head camera finds the board and a hand camera is aimed at it. |
 | `label`                  | string   | No       | Detection label to aim at. Empty means the highest-scoring detection. |
 | `arms`                   | object[] | Yes      | Arms the aim may move, in move order. `name`; `joints` = joint indexes it may change (all if empty); `weight` = cost of 1° of motion in squared degrees of aim error (default 0.001; raise it to keep an arm still unless needed). |
 | `image_point`            | [x, y]   | No       | Where the target's center should land, as fractions of image width and height. Default [0.5, 0.5]. |
 | `distance_mm`            | number   | No       | Wanted camera-to-target distance. Unset means don't care. |
 | `distance_weight`        | number   | No       | Cost of 10 mm of distance error, in squared degrees. Default 1. |
+| `view_direction`         | [x, y, z] | No      | Wanted direction of the camera's optical axis in the world frame, e.g. [0, 0, -1] to look straight down. |
+| `view_weight`            | number   | No       | Cost of 1° of view direction error, in squared degrees. Default 1. |
 | `tolerance_deg`          | number   | No       | Done when the target is within this of `image_point`. Default 2. |
 | `joint_limit_margin_deg` | number   | No       | Stay this far inside joint limits. Default 1. |
 | `max_iterations`         | number   | No       | Most look/move rounds per aim. Default 3. |

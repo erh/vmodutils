@@ -53,6 +53,9 @@ type CameraAimArm struct {
 type CameraAimConfig struct {
 	Camera        string `json:"camera"`
 	VisionService string `json:"vision_service"`
+	// TargetCamera finds the target, if it isn't camera (e.g. the head camera finds the board, a hand
+	// camera is aimed at it). Defaults to camera.
+	TargetCamera string `json:"target_camera,omitempty"`
 	// Label of the detection to aim at. Empty means the highest-scoring detection.
 	Label string `json:"label,omitempty"`
 	// Arms that may move, in the order they are moved.
@@ -65,6 +68,11 @@ type CameraAimConfig struct {
 	DistanceMm float64 `json:"distance_mm,omitempty"`
 	// DistanceWeight is the cost of 10 mm of distance error, in squared degrees. Default 1.
 	DistanceWeight float64 `json:"distance_weight,omitempty"`
+	// ViewDirection, if set, asks for the camera's optical axis to point this way in the world frame,
+	// e.g. [0, 0, -1] to look straight down.
+	ViewDirection []float64 `json:"view_direction,omitempty"`
+	// ViewWeight is the cost of one degree of view direction error, in squared degrees of aim error. Default 1.
+	ViewWeight float64 `json:"view_weight,omitempty"`
 
 	ToleranceDeg      float64 `json:"tolerance_deg,omitempty"`          // done when within this; default 2
 	JointMarginDeg    float64 `json:"joint_limit_margin_deg,omitempty"` // stay this far inside joint limits; default 1
@@ -80,8 +88,15 @@ func (c *CameraAimConfig) imagePoint() (float64, float64) {
 	return 0.5, 0.5
 }
 func (c *CameraAimConfig) distanceWeight() float64 { return defaultF(c.DistanceWeight, 1) }
-func (c *CameraAimConfig) tolerance() float64      { return defaultF(c.ToleranceDeg, 2) }
-func (c *CameraAimConfig) jointMargin() float64    { return defaultF(c.JointMarginDeg, 1) }
+func (c *CameraAimConfig) viewWeight() float64     { return defaultF(c.ViewWeight, 1) }
+func (c *CameraAimConfig) targetCamera() string {
+	if c.TargetCamera != "" {
+		return c.TargetCamera
+	}
+	return c.Camera
+}
+func (c *CameraAimConfig) tolerance() float64   { return defaultF(c.ToleranceDeg, 2) }
+func (c *CameraAimConfig) jointMargin() float64 { return defaultF(c.JointMarginDeg, 1) }
 func (c *CameraAimConfig) maxTargetDistance() float64 {
 	return defaultF(c.MaxTargetDistance, 3000)
 }
@@ -116,7 +131,13 @@ func (c *CameraAimConfig) Validate(path string) ([]string, []string, error) {
 			return nil, nil, fmt.Errorf("%s: image_point values must be between 0 and 1", path)
 		}
 	}
+	if len(c.ViewDirection) != 0 && (len(c.ViewDirection) != 3 || r3.Vector{X: c.ViewDirection[0], Y: c.ViewDirection[1], Z: c.ViewDirection[2]}.Norm() == 0) {
+		return nil, nil, fmt.Errorf("%s: view_direction must be a non-zero [x, y, z]", path)
+	}
 	deps := []string{c.Camera, c.VisionService, framesystem.PublicServiceName.String()}
+	if c.TargetCamera != "" {
+		deps = append(deps, c.TargetCamera)
+	}
 	for _, a := range c.Arms {
 		if a.Name == "" {
 			return nil, nil, fmt.Errorf("%s: every arm needs a name", path)
@@ -133,10 +154,11 @@ type CameraAim struct {
 	cfg    *CameraAimConfig
 	logger logging.Logger
 
-	camera camera.Camera
-	vision vision.Service
-	fsSvc  framesystem.Service
-	arms   map[string]arm.Arm
+	camera       camera.Camera
+	targetCamera camera.Camera
+	vision       vision.Service
+	fsSvc        framesystem.Service
+	arms         map[string]arm.Arm
 
 	mu   sync.Mutex
 	busy bool
@@ -157,6 +179,10 @@ func newCameraAim(ctx context.Context, deps resource.Dependencies, config resour
 		last:   map[string]interface{}{"state": "idle"},
 	}
 	ca.camera, err = camera.FromProvider(deps, conf.Camera)
+	if err != nil {
+		return nil, err
+	}
+	ca.targetCamera, err = camera.FromProvider(deps, conf.targetCamera())
 	if err != nil {
 		return nil, err
 	}
@@ -250,7 +276,7 @@ func (ca *CameraAim) aim(ctx context.Context) (map[string]interface{}, error) {
 				return err
 			}
 			steps = append(steps, p.toMap())
-			if p.CurrentErrDeg <= ca.cfg.tolerance() && !p.distanceOff(ca.cfg) {
+			if p.CurrentErrDeg <= ca.cfg.tolerance() && !p.distanceOff(ca.cfg) && p.CurrentViewDeg <= ca.cfg.tolerance() {
 				res["done"] = true
 				res["reason"] = "on target"
 				return nil
@@ -306,6 +332,8 @@ type aimPlan struct {
 	Detection      map[string]interface{}
 	CurrentErrDeg  float64
 	CurrentDistMm  float64
+	CurrentViewDeg float64
+	PlannedViewDeg float64
 	PlannedErrDeg  float64
 	PlannedDistMm  float64
 	CurrentJoints  map[string][]float64
@@ -358,20 +386,22 @@ func (p *aimPlan) toMap() map[string]interface{} {
 		"planned_distance_mm": p.PlannedDistMm,
 		"current_joints_deg":  degsMap(p.CurrentJoints),
 		"planned_joints_deg":  degsMap(p.Joints),
+		"current_view_deg":    p.CurrentViewDeg,
+		"planned_view_deg":    p.PlannedViewDeg,
 	}
 }
 
 // plan looks once and solves for joints, without moving anything.
 func (ca *CameraAim) plan(ctx context.Context) (*aimPlan, error) {
-	props, err := ca.camera.Properties(ctx)
+	props, err := ca.targetCamera.Properties(ctx)
 	if err != nil {
 		return nil, err
 	}
 	if props.IntrinsicParams == nil {
-		return nil, errors.New("camera has no intrinsics, so detections can't be turned into 3d points")
+		return nil, errors.New("target camera has no intrinsics, so detections can't be turned into 3d points")
 	}
 
-	dets, err := ca.vision.DetectionsFromCamera(ctx, ca.cfg.Camera, nil)
+	dets, err := ca.vision.DetectionsFromCamera(ctx, ca.cfg.targetCamera(), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -380,7 +410,7 @@ func (ca *CameraAim) plan(ctx context.Context) (*aimPlan, error) {
 		return nil, fmt.Errorf("no %q detection from %s", ca.cfg.Label, ca.cfg.VisionService)
 	}
 
-	pc, err := ca.camera.NextPointCloud(ctx, nil)
+	pc, err := ca.targetCamera.NextPointCloud(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -403,7 +433,7 @@ func (ca *CameraAim) plan(ctx context.Context) (*aimPlan, error) {
 	}
 	li := inputs.ToLinearInputs()
 
-	pcFrame := ca.cfg.Camera
+	pcFrame := ca.cfg.targetCamera()
 	if props.DefaultReferenceFrame != "" {
 		pcFrame = props.DefaultReferenceFrame
 	}
@@ -413,13 +443,27 @@ func (ca *CameraAim) plan(ctx context.Context) (*aimPlan, error) {
 	}
 	target := tw.(*referenceframe.PoseInFrame).Pose().Point()
 
-	u, v := ca.cfg.imagePoint()
-	ip := props.IntrinsicParams
-	ray := r3.Vector{
-		X: (u*float64(ip.Width) - ip.Ppx) / ip.Fx,
-		Y: (v*float64(ip.Height) - ip.Ppy) / ip.Fy,
-		Z: 1,
-	}.Normalize()
+	// the ray through image_point of the aimed camera (its optical axis if it has no intrinsics)
+	ray := r3.Vector{Z: 1}
+	aimProps := props
+	if ca.cfg.TargetCamera != "" {
+		aimProps, err = ca.camera.Properties(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if ip := aimProps.IntrinsicParams; ip != nil {
+		u, v := ca.cfg.imagePoint()
+		ray = r3.Vector{
+			X: (u*float64(ip.Width) - ip.Ppx) / ip.Fx,
+			Y: (v*float64(ip.Height) - ip.Ppy) / ip.Fy,
+			Z: 1,
+		}.Normalize()
+	}
+	var viewDir r3.Vector
+	if len(ca.cfg.ViewDirection) == 3 {
+		viewDir = r3.Vector{X: ca.cfg.ViewDirection[0], Y: ca.cfg.ViewDirection[1], Z: ca.cfg.ViewDirection[2]}.Normalize()
+	}
 
 	vars, err := aimVars(fs, li, ca.cfg.Arms, ca.cfg.jointMargin())
 	if err != nil {
@@ -428,6 +472,7 @@ func (ca *CameraAim) plan(ctx context.Context) (*aimPlan, error) {
 	prob := &aimProblem{
 		fs: fs, li: li, cameraFrame: ca.cfg.Camera, target: target, ray: ray,
 		distanceMm: ca.cfg.DistanceMm, distanceWeight: ca.cfg.distanceWeight(), vars: vars,
+		viewDir: viewDir, viewWeight: ca.cfg.viewWeight(),
 	}
 	sol, err := prob.solve()
 	if err != nil {
@@ -533,6 +578,8 @@ type aimProblem struct {
 	ray            r3.Vector // unit, in the camera frame: where the target should be
 	distanceMm     float64
 	distanceWeight float64
+	viewDir        r3.Vector // world; zero means don't care
+	viewWeight     float64
 	vars           []aimVar
 }
 
@@ -551,25 +598,31 @@ func (p *aimProblem) inputsFor(x []float64) *referenceframe.LinearInputs {
 	return li
 }
 
-// errors returns the angle (degrees) between the wanted ray and the target, and the camera-target distance.
-func (p *aimProblem) errors(x []float64) (float64, float64, error) {
+// errors returns the angle (degrees) between the wanted ray and the target, the camera-target distance,
+// and the angle (degrees) between the optical axis and viewDir (0 if viewDir is unset).
+func (p *aimProblem) errors(x []float64) (float64, float64, float64, error) {
 	tf, err := p.fs.Transform(p.inputsFor(x), referenceframe.NewPoseInFrame(p.cameraFrame, spatialmath.NewZeroPose()), referenceframe.World)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, 0, err
 	}
 	cam := tf.(*referenceframe.PoseInFrame).Pose()
 	rayEnd := spatialmath.Compose(cam, spatialmath.NewPoseFromPoint(p.ray.Mul(1000))).Point()
 	want := rayEnd.Sub(cam.Point())
 	have := p.target.Sub(cam.Point())
-	return want.Angle(have).Degrees(), have.Norm(), nil
+	view := 0.0
+	if p.viewDir.Norm() > 0 {
+		axis := spatialmath.Compose(cam, spatialmath.NewPoseFromPoint(r3.Vector{Z: 1000})).Point().Sub(cam.Point())
+		view = axis.Angle(p.viewDir).Degrees()
+	}
+	return want.Angle(have).Degrees(), have.Norm(), view, nil
 }
 
 func (p *aimProblem) cost(x []float64) (float64, error) {
-	ang, dist, err := p.errors(x)
+	ang, dist, view, err := p.errors(x)
 	if err != nil {
 		return 0, err
 	}
-	c := ang * ang
+	c := ang*ang + p.viewWeight*view*view
 	if p.distanceMm > 0 {
 		d := (dist - p.distanceMm) / 10
 		c += p.distanceWeight * d * d
@@ -623,7 +676,7 @@ func (p *aimProblem) solve() (*aimPlan, error) {
 	}
 
 	plan := &aimPlan{TargetWorld: p.target, PlannedCostVal: best}
-	plan.CurrentErrDeg, plan.CurrentDistMm, err = p.errors(startNoClamp)
+	plan.CurrentErrDeg, plan.CurrentDistMm, plan.CurrentViewDeg, err = p.errors(startNoClamp)
 	if err != nil {
 		return nil, err
 	}
@@ -631,7 +684,7 @@ func (p *aimProblem) solve() (*aimPlan, error) {
 	if err != nil {
 		return nil, err
 	}
-	plan.PlannedErrDeg, plan.PlannedDistMm, err = p.errors(x)
+	plan.PlannedErrDeg, plan.PlannedDistMm, plan.PlannedViewDeg, err = p.errors(x)
 	if err != nil {
 		return nil, err
 	}

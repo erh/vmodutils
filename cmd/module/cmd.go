@@ -27,6 +27,8 @@ func main() {
 		resource.APIModel{vision.API, touch.ClusterModel},
 		resource.APIModel{camera.API, touch.LookAtCameraModel},
 		resource.APIModel{toggleswitch.API, touch.MultiArmPositionSwitchModel},
+		resource.APIModel{toggleswitch.API, touch.BaseApproachModel},
+		resource.APIModel{toggleswitch.API, touch.CameraAimModel},
 		resource.APIModel{sensor.API, touch.CalibrationCheckerModel},
 		resource.APIModel{sensor.API, vmodutils.SessionCaptureModel},
 		resource.APIModel{generic.API, vmodutils.HTTPRedirectModel},

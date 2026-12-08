@@ -26,7 +26,7 @@ func TestPlanApproachStepMovesThenStops(t *testing.T) {
 
 	// table 2m ahead: take a max step
 	table := wall(2000)
-	s := planApproachStep(cfg, testFootprint, table, table)
+	s := planApproachStep(cfg, testFootprint, nil, 0, table, table)
 	test.That(t, s.Done, test.ShouldBeFalse)
 	test.That(t, s.SpinDeg, test.ShouldEqual, 0)
 	test.That(t, s.MoveMm, test.ShouldEqual, 300)
@@ -34,13 +34,13 @@ func TestPlanApproachStepMovesThenStops(t *testing.T) {
 
 	// table 500mm ahead of origin = 200 clearance: move 50 to leave 150
 	table = wall(500)
-	s = planApproachStep(cfg, testFootprint, table, table)
+	s = planApproachStep(cfg, testFootprint, nil, 0, table, table)
 	test.That(t, s.Done, test.ShouldBeFalse)
 	test.That(t, s.MoveMm, test.ShouldEqual, 50)
 
 	// already at the stop distance
 	table = wall(460)
-	s = planApproachStep(cfg, testFootprint, table, table)
+	s = planApproachStep(cfg, testFootprint, nil, 0, table, table)
 	test.That(t, s.Done, test.ShouldBeTrue)
 	test.That(t, s.Reason, test.ShouldEqual, "as close as safely possible")
 }
@@ -49,18 +49,18 @@ func TestPlanApproachStepObstacleInWay(t *testing.T) {
 	cfg := &BaseApproachConfig{}
 	table := wall(3000)
 	obstacles := append([]r3.Vector{{X: 700, Y: 100, Z: 400}}, table...)
-	s := planApproachStep(cfg, testFootprint, table, obstacles)
+	s := planApproachStep(cfg, testFootprint, nil, 0, table, obstacles)
 	test.That(t, s.ClearanceMm, test.ShouldAlmostEqual, 400)
 	test.That(t, s.MoveMm, test.ShouldEqual, 250)
 
 	// an obstacle off to the side of the corridor doesn't limit forward motion
 	obstacles = append([]r3.Vector{{X: 700, Y: 600, Z: 400}}, table...)
-	s = planApproachStep(cfg, testFootprint, table, obstacles)
+	s = planApproachStep(cfg, testFootprint, nil, 0, table, obstacles)
 	test.That(t, s.MoveMm, test.ShouldEqual, 300)
 
 	// points inside the footprint are the robot itself
 	obstacles = append([]r3.Vector{{X: 100, Y: 0, Z: 400}}, table...)
-	s = planApproachStep(cfg, testFootprint, table, obstacles)
+	s = planApproachStep(cfg, testFootprint, nil, 0, table, obstacles)
 	test.That(t, s.SpinSafe, test.ShouldBeTrue)
 	test.That(t, s.MoveMm, test.ShouldEqual, 300)
 }
@@ -70,20 +70,20 @@ func TestPlanApproachStepSpin(t *testing.T) {
 
 	// target off to the left, nothing close: spin to it (counterclockwise is positive)
 	target := []r3.Vector{{X: 2000, Y: 2000, Z: 700}}
-	s := planApproachStep(cfg, testFootprint, target, target)
+	s := planApproachStep(cfg, testFootprint, nil, 0, target, target)
 	test.That(t, s.Done, test.ShouldBeFalse)
 	test.That(t, s.SpinDeg, test.ShouldAlmostEqual, 45)
 
 	// something within the spin radius: refuse to spin, and give up since 45 deg off
 	obstacles := append([]r3.Vector{{X: -350, Y: -350, Z: 400}}, target...)
-	s = planApproachStep(cfg, testFootprint, target, obstacles)
+	s = planApproachStep(cfg, testFootprint, nil, 0, target, obstacles)
 	test.That(t, s.SpinSafe, test.ShouldBeFalse)
 	test.That(t, s.Done, test.ShouldBeTrue)
 
 	// slightly off and can't spin: drive anyway
 	target = []r3.Vector{{X: 2000, Y: -175, Z: 700}} // ~5 deg right
 	obstacles = append([]r3.Vector{{X: -350, Y: -350, Z: 400}}, target...)
-	s = planApproachStep(cfg, testFootprint, target, obstacles)
+	s = planApproachStep(cfg, testFootprint, nil, 0, target, obstacles)
 	test.That(t, s.Done, test.ShouldBeFalse)
 	test.That(t, s.SpinDeg, test.ShouldEqual, 0)
 	test.That(t, s.MoveMm, test.ShouldEqual, 300)
@@ -92,13 +92,82 @@ func TestPlanApproachStepSpin(t *testing.T) {
 func TestPlanApproachStepLostTarget(t *testing.T) {
 	cfg := &BaseApproachConfig{}
 	// lost the target but something is close ahead (probably the target): keep going
-	s := planApproachStep(cfg, testFootprint, nil, wall(700))
+	s := planApproachStep(cfg, testFootprint, nil, 0, nil, wall(700))
 	test.That(t, s.Done, test.ShouldBeFalse)
 	test.That(t, s.MoveMm, test.ShouldEqual, 250)
 
 	// lost the target and nothing ahead: stop
-	s = planApproachStep(cfg, testFootprint, nil, nil)
+	s = planApproachStep(cfg, testFootprint, nil, 0, nil, nil)
 	test.That(t, s.Done, test.ShouldBeTrue)
+}
+
+// tableEdge returns points along a table top's near edge at forward distance x and height z.
+func tableEdge(x, z float64) []r3.Vector {
+	out := []r3.Vector{}
+	for y := -400.0; y <= 400; y += 20 {
+		out = append(out, r3.Vector{X: x, Y: y, Z: z})
+	}
+	return out
+}
+
+func TestPlanApproachStepBodyProfile(t *testing.T) {
+	cfg := &BaseApproachConfig{BodyProfile: true}
+	fp := Footprint{Front: 300, Back: -300, Left: 300, Right: -300, Top: 330}
+	base := columnSlab(fp)
+	base.Top = fp.Top
+	table := tableEdge(500, 600) // table top 200 mm past the base front, above the base
+
+	// without a profile the base is a full-height column: 200 clearance, move 50
+	s := planApproachStep(cfg, fp, nil, 0, table, table)
+	test.That(t, s.ClearanceMm, test.ShouldAlmostEqual, 200)
+	test.That(t, s.MoveMm, test.ShouldEqual, 50)
+
+	// base only: the table top is above it, so nothing is in the way
+	s = planApproachStep(cfg, fp, []bodySlab{base}, 0, table, table)
+	test.That(t, math.IsInf(s.ClearanceMm, 1), test.ShouldBeTrue)
+	test.That(t, s.MoveMm, test.ShouldEqual, 300)
+
+	// a torso reaching to x=100 at table height limits it: 400 clearance
+	torso := bodySlab{Name: "torso", Front: 100, Back: -100, Left: 100, Right: -100, Bottom: 330, Top: 1200}
+	s = planApproachStep(cfg, fp, []bodySlab{base, torso}, 0, table, table)
+	test.That(t, s.ClearanceMm, test.ShouldAlmostEqual, 400)
+	test.That(t, s.LimitedBy, test.ShouldEqual, "torso")
+	test.That(t, s.MoveMm, test.ShouldEqual, 250)
+
+	// grippers hanging forward to x=450, just above the table: they set the limit (50 mm, so stop)
+	grippers := bodySlab{Name: "gripper", Front: 450, Back: 350, Left: 250, Right: -250, Bottom: 640, Top: 800}
+	s = planApproachStep(cfg, fp, []bodySlab{base, torso, grippers}, 0, table, table)
+	test.That(t, s.ClearanceMm, test.ShouldAlmostEqual, 50)
+	test.That(t, s.LimitedBy, test.ShouldEqual, "gripper")
+	test.That(t, s.Done, test.ShouldBeTrue)
+
+	// something low in front still stops the base
+	low := append(tableEdge(500, 600), r3.Vector{X: 450, Y: 0, Z: 100})
+	s = planApproachStep(cfg, fp, []bodySlab{base, torso}, 0, table, low)
+	test.That(t, s.ClearanceMm, test.ShouldAlmostEqual, 150)
+	test.That(t, s.LimitedBy, test.ShouldEqual, "base")
+
+	// above the base and inside its outline, before driving: the robot itself (e.g. a part with no geometry)
+	over := append(tableEdge(500, 600), r3.Vector{X: 250, Y: 0, Z: 600})
+	s = planApproachStep(cfg, fp, []bodySlab{base, torso}, 0, table, over)
+	test.That(t, s.ClearanceMm, test.ShouldAlmostEqual, 400)
+
+	// the same point after driving 100 mm: it's in the strip the base front just slid under, so it's real
+	s = planApproachStep(cfg, fp, []bodySlab{base, torso}, 100, table, over)
+	test.That(t, s.ClearanceMm, test.ShouldAlmostEqual, 150)
+	test.That(t, s.LimitedBy, test.ShouldEqual, "torso")
+}
+
+func TestSelfSlabs(t *testing.T) {
+	box, err := spatialmath.NewBox(spatialmath.NewPoseFromPoint(r3.Vector{X: 400, Y: 0, Z: 700}), r3.Vector{X: 100, Y: 200, Z: 300}, "gripper")
+	test.That(t, err, test.ShouldBeNil)
+	slabs := selfSlabs([]spatialmath.Geometry{box}, func(p r3.Vector) r3.Vector { return p })
+	test.That(t, len(slabs), test.ShouldEqual, 1)
+	test.That(t, slabs[0].Name, test.ShouldEqual, "gripper")
+	test.That(t, slabs[0].Front, test.ShouldAlmostEqual, 450)
+	test.That(t, slabs[0].Back, test.ShouldAlmostEqual, 350)
+	test.That(t, slabs[0].Bottom, test.ShouldAlmostEqual, 550)
+	test.That(t, slabs[0].Top, test.ShouldAlmostEqual, 850)
 }
 
 func TestForwardTransform(t *testing.T) {

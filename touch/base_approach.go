@@ -45,6 +45,9 @@ type Footprint struct {
 	Back  float64 `json:"back"`
 	Left  float64 `json:"left"`
 	Right float64 `json:"right"`
+	// Top is the base's height in mm. It only matters with body_profile; 0 means unknown, and the base
+	// is then treated as reaching all the way up.
+	Top float64 `json:"top,omitempty"`
 }
 
 func (f Footprint) contains(p r3.Vector) bool {
@@ -97,6 +100,14 @@ type BaseApproachConfig struct {
 	MaxUnalignedDeg   float64 `json:"max_unaligned_deg,omitempty"`
 	MinTargetPoints   int     `json:"min_target_points,omitempty"`
 	MaxIterations     int     `json:"max_iterations,omitempty"`
+
+	// BodyProfile checks each obstacle only against the parts of the robot at its height: the base up to
+	// its top, plus every other geometry in the frame system (arms, grippers, head...) where it currently
+	// is. This lets the base slide under a table top while the arms still keep their distance from it.
+	// Off by default: then the base footprint is treated as a column reaching all the way up, which is
+	// the safe choice when the robot's upper body has no geometries.
+	BodyProfile    bool    `json:"body_profile,omitempty"`
+	HeightMarginMm float64 `json:"height_margin_mm,omitempty"`
 }
 
 func defaultF(v, d float64) float64 {
@@ -114,6 +125,7 @@ func (c *BaseApproachConfig) maxHeight() float64    { return defaultF(c.MaxObsta
 func (c *BaseApproachConfig) targetMaxHeight() float64 {
 	return defaultF(c.TargetMaxHeightMm, c.maxHeight())
 }
+func (c *BaseApproachConfig) heightMargin() float64 { return defaultF(c.HeightMarginMm, 50) }
 func (c *BaseApproachConfig) maxStep() float64      { return defaultF(c.MaxStepMm, 300) }
 func (c *BaseApproachConfig) minStep() float64      { return defaultF(c.MinStepMm, 20) }
 func (c *BaseApproachConfig) speed() float64        { return defaultF(c.SpeedMmPerSec, 100) }
@@ -361,7 +373,7 @@ func (ba *BaseApproach) DoCommand(ctx context.Context, cmd map[string]interface{
 		if err != nil {
 			return nil, err
 		}
-		step, _, err := ba.look(ctx, fp, false)
+		step, _, err := ba.look(ctx, fp, false, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -388,6 +400,7 @@ func (ba *BaseApproach) approach(ctx context.Context) (map[string]interface{}, e
 	}
 
 	movedMm, spunDeg := 0.0, 0.0
+	sweptMm := 0.0 // straight distance driven since the last spin; see planApproachStep
 	seenTarget := false
 	var step approachStep
 	for i := 0; i < ba.cfg.maxIterations(); i++ {
@@ -396,7 +409,7 @@ func (ba *BaseApproach) approach(ctx context.Context) (map[string]interface{}, e
 		}
 
 		var seen bool
-		step, seen, err = ba.look(ctx, fp, seenTarget)
+		step, seen, err = ba.look(ctx, fp, seenTarget, sweptMm)
 		if err != nil {
 			return map[string]interface{}{"moved_mm": movedMm, "spun_deg": spunDeg}, err
 		}
@@ -411,6 +424,7 @@ func (ba *BaseApproach) approach(ctx context.Context) (map[string]interface{}, e
 				return map[string]interface{}{"moved_mm": movedMm, "spun_deg": spunDeg}, err
 			}
 			spunDeg += step.SpinDeg
+			sweptMm = 0
 			continue
 		}
 		if step.MoveMm > 0 {
@@ -418,6 +432,7 @@ func (ba *BaseApproach) approach(ctx context.Context) (map[string]interface{}, e
 				return map[string]interface{}{"moved_mm": movedMm, "spun_deg": spunDeg}, err
 			}
 			movedMm += step.MoveMm
+			sweptMm += step.MoveMm
 		}
 	}
 
@@ -433,7 +448,7 @@ func (ba *BaseApproach) approach(ctx context.Context) (map[string]interface{}, e
 }
 
 // look gathers the target and obstacle points and decides on the next step.
-func (ba *BaseApproach) look(ctx context.Context, fp Footprint, seenBefore bool) (approachStep, bool, error) {
+func (ba *BaseApproach) look(ctx context.Context, fp Footprint, seenBefore bool, sweptMm float64) (approachStep, bool, error) {
 	self, err := ba.selfGeometries(ctx)
 	if err != nil {
 		ba.logger.Warnf("not filtering robot self points: %v", err)
@@ -445,14 +460,16 @@ func (ba *BaseApproach) look(ctx context.Context, fp Footprint, seenBefore bool)
 	}
 	target = filterMaxHeight(target, ba.cfg.targetMaxHeight())
 
+	body := ba.bodyProfile(fp, self)
+
 	obstacles := append([]r3.Vector{}, target...)
-	perSource := map[string]interface{}{"target": sourceSummary(fp, ba.cfg.sideMargin(), target)}
+	perSource := map[string]interface{}{"target": sourceSummary(ba.cfg, body, target)}
 	for _, s := range ba.sensors {
 		pts, err := ba.cameraPointsInBase(ctx, s.name, s.cam, self)
 		if err != nil {
 			return approachStep{}, false, fmt.Errorf("safety sensor %s: %w", s.name, err)
 		}
-		perSource[s.name] = sourceSummary(fp, ba.cfg.sideMargin(), pts)
+		perSource[s.name] = sourceSummary(ba.cfg, body, pts)
 		obstacles = append(obstacles, pts...)
 	}
 
@@ -464,9 +481,10 @@ func (ba *BaseApproach) look(ctx context.Context, fp Footprint, seenBefore bool)
 		}
 	}
 
-	step := planApproachStep(ba.cfg, fp, target, obstacles)
+	step := planApproachStep(ba.cfg, fp, body, sweptMm, target, obstacles)
 	step.ClearanceBySource = perSource
 	step.Footprint = fp
+	step.Body = body
 	step.SelfGeometries = len(self)
 	step.TargetObjects = targetDebug
 	return step, seen, nil
@@ -703,6 +721,7 @@ func footprintFromGeometry(g spatialmath.Geometry, toLocal func(r3.Vector) r3.Ve
 	fp := Footprint{Front: math.Inf(-1), Back: math.Inf(1), Left: math.Inf(-1), Right: math.Inf(1)}
 	for _, p := range pts {
 		l := toLocal(p)
+		fp.Top = math.Max(fp.Top, l.Z)
 		fp.Front = math.Max(fp.Front, l.X)
 		fp.Back = math.Min(fp.Back, l.X)
 		fp.Left = math.Max(fp.Left, l.Y)
@@ -728,36 +747,125 @@ type approachStep struct {
 	NearestObstacle   r3.Vector // the corridor point that set ClearanceMm
 	ClearanceBySource map[string]interface{}
 	Footprint         Footprint
+	Body              []bodySlab
+	LimitedBy         string // the body part that set ClearanceMm
 	SelfGeometries    int
 	TargetObjects     []map[string]interface{}
 }
 
+// bodySlab is a box-shaped part of the robot, in (forward, left, up) base coordinates, that has to stay
+// clear of obstacles as the base drives forward.
+type bodySlab struct {
+	Name                     string
+	Front, Back, Left, Right float64
+	Bottom, Top              float64
+}
+
+func bodyMaps(body []bodySlab) []interface{} {
+	out := make([]interface{}, 0, len(body))
+	for _, b := range body {
+		out = append(out, b.toMap())
+	}
+	return out
+}
+
+// toMap reports a slab for status, with the infinities of a full-height column as nil.
+func (b bodySlab) toMap() map[string]interface{} {
+	return map[string]interface{}{
+		"name": b.Name, "front": b.Front, "back": b.Back, "left": b.Left, "right": b.Right,
+		"bottom": finiteOrNil(b.Bottom), "top": finiteOrNil(b.Top),
+	}
+}
+
+// atHeight reports whether an obstacle at height z can hit this slab.
+func (b bodySlab) atHeight(z, margin float64) bool {
+	return z >= b.Bottom-margin && z <= b.Top+margin
+}
+
+// clearance is how far the slab can move forward before it reaches p, or +Inf if p is not in its way.
+func (b bodySlab) clearance(p r3.Vector, sideMargin, heightMargin float64) float64 {
+	if !b.atHeight(p.Z, heightMargin) || p.X <= b.Front || p.Y < b.Right-sideMargin || p.Y > b.Left+sideMargin {
+		return math.Inf(1)
+	}
+	return p.X - b.Front
+}
+
+// spinRadius is how far the slab reaches from the base origin, i.e. what it sweeps when spinning in place.
+func (b bodySlab) spinRadius() float64 {
+	r := 0.0
+	for _, x := range []float64{b.Front, b.Back} {
+		for _, y := range []float64{b.Left, b.Right} {
+			r = math.Max(r, math.Hypot(x, y))
+		}
+	}
+	return r
+}
+
+// columnSlab is the footprint as a column reaching all the way up: the behavior without body_profile.
+func columnSlab(fp Footprint) bodySlab {
+	return bodySlab{Name: "base", Front: fp.Front, Back: fp.Back, Left: fp.Left, Right: fp.Right,
+		Bottom: math.Inf(-1), Top: math.Inf(1)}
+}
+
+// bodyProfile returns the slabs to check obstacles against. Without body_profile (or without a known
+// base height) that is just the footprint as a full-height column.
+func (ba *BaseApproach) bodyProfile(fp Footprint, self []spatialmath.Geometry) []bodySlab {
+	if !ba.cfg.BodyProfile || fp.Top <= 0 {
+		return []bodySlab{columnSlab(fp)}
+	}
+	base := columnSlab(fp)
+	base.Top = fp.Top
+	return append([]bodySlab{base}, selfSlabs(self, ba.toLocal)...)
+}
+
+// selfSlabs turns the robot's own geometries (in the base frame) into slabs.
+func selfSlabs(self []spatialmath.Geometry, toLocal func(r3.Vector) r3.Vector) []bodySlab {
+	out := []bodySlab{}
+	for _, g := range self {
+		pts := g.ToPoints(10)
+		if len(pts) == 0 {
+			continue
+		}
+		s := bodySlab{Name: g.Label(), Front: math.Inf(-1), Back: math.Inf(1), Left: math.Inf(-1), Right: math.Inf(1),
+			Bottom: math.Inf(1), Top: math.Inf(-1)}
+		for _, p := range pts {
+			l := toLocal(p)
+			s.Front, s.Back = math.Max(s.Front, l.X), math.Min(s.Back, l.X)
+			s.Left, s.Right = math.Max(s.Left, l.Y), math.Min(s.Right, l.Y)
+			s.Top, s.Bottom = math.Max(s.Top, l.Z), math.Min(s.Bottom, l.Z)
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
+// bodyClearance is the free distance ahead of the body for one point, and the slab that sets it.
+func bodyClearance(cfg *BaseApproachConfig, body []bodySlab, p r3.Vector) (float64, string) {
+	c, name := math.Inf(1), ""
+	for _, b := range body {
+		if d := b.clearance(p, cfg.sideMargin(), cfg.heightMargin()); d < c {
+			c, name = d, b.Name
+		}
+	}
+	return c, name
+}
+
 // sourceSummary reports one source's corridor clearance and the point that sets it.
-func sourceSummary(fp Footprint, margin float64, pts []r3.Vector) map[string]interface{} {
+func sourceSummary(cfg *BaseApproachConfig, body []bodySlab, pts []r3.Vector) map[string]interface{} {
 	c := math.Inf(1)
 	var nearest r3.Vector
+	var by string
 	for _, p := range pts {
-		if p.X > fp.Front && p.Y >= fp.Right-margin && p.Y <= fp.Left+margin && p.X-fp.Front < c {
-			c = p.X - fp.Front
-			nearest = p
+		if d, name := bodyClearance(cfg, body, p); d < c {
+			c, nearest, by = d, p, name
 		}
 	}
 	out := map[string]interface{}{"points": len(pts), "clearance_mm": finiteOrNil(c)}
 	if !math.IsInf(c, 1) {
 		out["nearest"] = []float64{nearest.X, nearest.Y, nearest.Z}
+		out["limited_by"] = by
 	}
 	return out
-}
-
-// corridorClearance is the free distance ahead of the footprint front in the corridor the base sweeps.
-func corridorClearance(fp Footprint, margin float64, pts []r3.Vector) float64 {
-	c := math.Inf(1)
-	for _, p := range pts {
-		if p.X > fp.Front && p.Y >= fp.Right-margin && p.Y <= fp.Left+margin {
-			c = math.Min(c, p.X-fp.Front)
-		}
-	}
-	return c
 }
 
 func (s approachStep) String() string {
@@ -787,30 +895,44 @@ func (s approachStep) toMap() map[string]interface{} {
 		"nearest_obstacle":    map[string]float64{"forward": s.NearestObstacle.X, "left": s.NearestObstacle.Y, "up": s.NearestObstacle.Z},
 		"clearance_by_source": s.ClearanceBySource,
 		"self_geometries":     s.SelfGeometries,
+		"limited_by":          s.LimitedBy,
+		"body":                bodyMaps(s.Body),
 		"target_objects":      s.TargetObjects,
-		"footprint":           map[string]float64{"front": s.Footprint.Front, "back": s.Footprint.Back, "left": s.Footprint.Left, "right": s.Footprint.Right},
+		"footprint":           map[string]float64{"front": s.Footprint.Front, "back": s.Footprint.Back, "left": s.Footprint.Left, "right": s.Footprint.Right, "top": s.Footprint.Top},
 	}
 }
 
 // planApproachStep decides what to do next. All points are (forward, left, up) in the base frame, already
 // height filtered. target may be empty if the target isn't currently visible; obstacles should include it.
-func planApproachStep(cfg *BaseApproachConfig, fp Footprint, target, obstacles []r3.Vector) approachStep {
+// planApproachStep decides the next step from the target and obstacle points (forward, left, up in the base
+// frame). sweptMm is how far the base has driven straight ahead since the approach started or last spun.
+//
+// Points inside the footprint's outline are the robot seeing itself, with one exception under body_profile:
+// above the base, a point in the strip the base front has just driven into (the last sweptMm of the
+// footprint) can be something real the base slid under, such as a table top, and still counts against
+// the parts of the robot above the base. Farther back over the base it can only be the robot, including
+// parts that have no frame geometry.
+func planApproachStep(cfg *BaseApproachConfig, fp Footprint, body []bodySlab, sweptMm float64, target, obstacles []r3.Vector) approachStep {
+	if len(body) == 0 {
+		body = []bodySlab{columnSlab(fp)}
+	}
 	step := approachStep{TargetDistMm: math.Inf(1), ClearanceMm: math.Inf(1), SpinSafe: true}
 	margin := cfg.sideMargin()
-	spinR := fp.spinRadius() + margin
+	hMargin := cfg.heightMargin()
 
 	for _, p := range obstacles {
-		if fp.contains(p) {
+		if fp.contains(p) && (body[0].atHeight(p.Z, hMargin) || p.X <= fp.Front-sweptMm) {
 			continue // the robot seeing itself
 		}
-		if math.Hypot(p.X, p.Y) < spinR {
-			step.SpinSafe = false
-		}
-		if p.X > fp.Front && p.Y >= fp.Right-margin && p.Y <= fp.Left+margin {
-			if p.X-fp.Front < step.ClearanceMm {
-				step.ClearanceMm = p.X - fp.Front
-				step.NearestObstacle = p
+		for _, b := range body {
+			if b.atHeight(p.Z, hMargin) && math.Hypot(p.X, p.Y) < b.spinRadius()+margin {
+				step.SpinSafe = false
 			}
+		}
+		if d, name := bodyClearance(cfg, body, p); d < step.ClearanceMm {
+			step.ClearanceMm = d
+			step.NearestObstacle = p
+			step.LimitedBy = name
 		}
 	}
 

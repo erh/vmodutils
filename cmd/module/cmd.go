@@ -8,6 +8,7 @@ import (
 	"go.viam.com/rdk/components/switch"
 	"go.viam.com/rdk/module"
 	"go.viam.com/rdk/resource"
+	"go.viam.com/rdk/services/motion"
 	"go.viam.com/rdk/services/vision"
 
 	"github.com/erh/vmodutils"
@@ -32,6 +33,7 @@ func main() {
 		resource.APIModel{sensor.API, touch.CalibrationCheckerModel},
 		resource.APIModel{sensor.API, vmodutils.SessionCaptureModel},
 		resource.APIModel{generic.API, vmodutils.HTTPRedirectModel},
+		resource.APIModel{motion.API, touch.MotionWithObstaclesModel},
 	)
 
 }

@@ -16,10 +16,11 @@ The `erh:vmodutils` module bundles a few utility models for arm-based automation
 8. **`erh:vmodutils:multi-arm-position-switch`** — A switch that moves an arm between a configured list of joint positions, one per switch index.
 9. **`erh:vmodutils:base-approach`** — A switch that drives a base toward a detected object (e.g. a table) until it is as close as it can safely get, watching a set of lidars and cameras for obstacles.
 10. **`erh:vmodutils:camera-aim`** — A switch that moves chosen joints (e.g. head and waist) so a detected object lands at a chosen spot in a camera's image.
-11. **`erh:vmodutils:obstacle`** — A gripper that doesn't grip — it just publishes a set of static `Geometries` so the motion service can avoid them.
-12. **`erh:vmodutils:obstacle-open-box`** — A gripper that publishes the five faces of an open-top box as obstacle geometries, and can drive an arm to the box opening.
-13. **`erh:vmodutils:calibration-checker`** — A sensor that compares world-frame positions of a shared AprilTag across two or more pose trackers to detect arm/camera drift.
-14. **`erh:vmodutils:session-capture`** — A sensor wired into the data manager's `capture_control_sensor` that toggles capture on/off for a list of components and tags clips with a session id.
+11. **`erh:vmodutils:motion-with-obstacles`** — A motion service that wraps another (default `builtin`) and, on every `Move`, adds what its cameras currently see as obstacles, minus the robot itself and the spot being picked from or placed on.
+12. **`erh:vmodutils:obstacle`** — A gripper that doesn't grip — it just publishes a set of static `Geometries` so the motion service can avoid them.
+13. **`erh:vmodutils:obstacle-open-box`** — A gripper that publishes the five faces of an open-top box as obstacle geometries, and can drive an arm to the box opening.
+14. **`erh:vmodutils:calibration-checker`** — A sensor that compares world-frame positions of a shared AprilTag across two or more pose trackers to detect arm/camera drift.
+15. **`erh:vmodutils:session-capture`** — A sensor wired into the data manager's `capture_control_sensor` that toggles capture on/off for a list of components and tags clips with a session id.
 
 It also ships one **Viam application**:
 
@@ -363,7 +364,7 @@ Drives a base toward an object a vision service finds (for example a table) and 
 1. Finds the target: points of objects labeled `label` (or all objects if `label` is empty) from the vision service's `GetObjectPointClouds` on `camera`, or, if that returns nothing, the camera's point cloud cropped to the 2D detections labeled `label` (needs camera intrinsics).
 2. Reads a point cloud from every `safety_lidars` and `safety_cameras` entry, and transforms everything into the base frame using the frame system. Points below `min_obstacle_height_mm` (the floor) or above `max_obstacle_height_mm`, points inside the base's own footprint, and points within `self_margin_mm` of the robot's other geometries (arms, grippers) are ignored.
 3. If the target is more than `align_tolerance_deg` off center, spins to face it, but only when nothing is within the base's spin radius plus `side_margin_mm`.
-4. Otherwise measures the free distance ahead in the corridor the base sweeps (footprint width plus `side_margin_mm` per side) and moves forward `min(free - stop_distance_mm, max_step_mm)`.
+4. Otherwise measures the free distance ahead in the corridor the base sweeps (footprint width plus `side_margin_mm` per side) and moves forward `min(free - stop_distance_mm, max_step_mm)`. By default the footprint counts as a column reaching all the way up. With `body_profile`, each obstacle is only checked against the parts of the robot at its height: the base up to its top, and each of the robot's other frame-system geometries (torso, arms, grippers, head) where it currently is. That lets the base slide under a table top while the arms and torso keep `stop_distance_mm` from its edge. Points above the base and inside its outline still count as the robot itself, except in the strip the base front has driven into during this approach, where they can be the table top it slid under.
 5. Stops when the next step would be shorter than `min_step_mm`, when it would need to spin more than `max_unaligned_deg` but can't safely, or after `max_iterations`.
 
 The target's own points count as obstacles, so the base ends up `stop_distance_mm` from the nearest thing in front of it, normally the target. Every safety sensor and the camera must have a frame connected to the base in the frame system.
@@ -395,7 +396,9 @@ Positions: `0` = stop, `1` = approach. Setting `1` starts the approach in the ba
 | `safety_cameras`         | []string | *        | Depth cameras used to check for obstacles. *At least one safety sensor is required. |
 | `target_frame`           | string   | No       | Frame the vision service's object point clouds are in (e.g. `world`). Defaults to the camera's frame. |
 | `forward_axis`           | string   | No       | Which base-frame axis points forward: `+y` (Viam default), `+x`, `-y`, `-x`. |
-| `footprint`              | object   | No       | `{"front", "back", "left", "right"}` in mm from the base origin (back/right negative). Defaults to the bounding box of the base's frame geometry. |
+| `footprint`              | object   | No       | `{"front", "back", "left", "right", "top"}` in mm from the base origin (back/right negative; `top` is the base's height, used by `body_profile`). Defaults to the bounding box of the base's frame geometry. |
+| `body_profile`           | bool     | No       | Check obstacles against the robot's shape at their height instead of treating the footprint as full height (see step 4). Needs every part of the robot above the base to have a frame geometry, or it can drive those parts into things. Default false. |
+| `height_margin_mm`       | number   | No       | With `body_profile`, how far above or below a body part an obstacle still counts against it. Default 50. |
 | `self_margin_mm`         | number   | No       | Safety-sensor points within this distance of the robot's own frame-system geometries (arms, grippers, ...) are ignored. Default 50; negative turns the self filter off. |
 | `stop_distance_mm`       | number   | No       | Gap to leave between the footprint front and the nearest obstacle. Default 150. |
 | `side_margin_mm`         | number   | No       | Extra width on each side of the drive corridor, and extra radius for spin checks. Default 75. |
@@ -413,7 +416,7 @@ Positions: `0` = stop, `1` = approach. Setting `1` starts the approach in the ba
 
 ### DoCommand
 
-- `{"plan": true}` — look once and return what the next step would be (bearing, clearance, spin/move), plus the target centroid, nearest obstacle and clearance per sensor in base (forward, left, up) coordinates, without moving.
+- `{"plan": true}` — look once and return what the next step would be (bearing, clearance, spin/move), plus the target centroid, nearest obstacle, which body part it limits (`limited_by`), the body slabs used (`body`), and clearance per sensor in base (forward, left, up) coordinates, without moving.
 - `{"approach": true}` — run a whole approach and return when it finishes.
 - `{"start": true}` / `{"stop": true}` — same as setting position 1 / 0.
 - `{"status": true}` — result of the last approach (`state`, `reason`, `moved_mm`, `spun_deg`, `clearance_mm`, ...).
@@ -472,6 +475,46 @@ How it works:
 - `{"status": true}` — result of the last aim.
 
 ---
+
+## Model: `erh:vmodutils:motion-with-obstacles`
+
+A motion service that forwards everything to another motion service, and on each `Move` adds what its cameras see right now to the request's world state. Callers use it by name instead of `builtin`.
+
+Each move:
+
+1. Reads a point cloud from every camera and puts it in the world frame.
+2. Drops points below `min_z_mm` (the floor), farther than `max_distance_mm` from the moving component, within `self_margin_mm` of any robot geometry in the frame system (arms, grippers, held parts), and inside a vertical column of radius `keep_out_radius_mm` around where the component is now and where it's going (so the piece being grabbed and the square under it aren't obstacles).
+3. Bins what's left into `voxel_mm` cells. Each cell becomes a box `voxel_mm` across and only as tall as its points (plus 5 mm each way), so a flat table or board is a thin slab. A cell needs `min_points` points; past `max_obstacles` the fullest are kept.
+4. Adds the boxes as world-frame box obstacles next to any the caller passed, and calls the wrapped service.
+
+Pass extra `{"camera_obstacles": false}` to skip it for one move.
+
+```json
+{
+  "name": "motion-safe",
+  "api": "rdk:service:motion",
+  "model": "erh:vmodutils:motion-with-obstacles",
+  "attributes": {
+    "cameras": ["camera-forehead"],
+    "voxel_mm": 40,
+    "keep_out_radius_mm": 50
+  }
+}
+```
+
+| Attribute | Default | Description |
+|---|---|---|
+| `motion` | `builtin` | Motion service that does the planning. |
+| `cameras` | required | Point cloud cameras. |
+| `voxel_mm` | 40 | Obstacle box width. |
+| `min_points` | 5 | Points a cell needs to count. |
+| `min_z_mm` | 30 | Points below this world z are ignored. |
+| `self_margin_mm` | 50 | Points this close to the robot's own geometry are ignored. |
+| `keep_out_radius_mm` | 50 | Radius of the columns at the start and goal. |
+| `max_distance_mm` | 1200 | Points farther than this from the moving component are ignored. |
+| `max_obstacles` | 400 | Most boxes added per move. |
+
+DoCommand `{"obstacles": "<component>"}` returns what a move of that component would avoid right now (keep-out column at its current spot only): counts of dropped points by reason, `count`, and the box `centers` in world mm. Other DoCommands go to the wrapped service.
 
 ## Model: `erh:vmodutils:obstacle`
 

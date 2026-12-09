@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"time"
 
 	"github.com/golang/geo/r3"
 
@@ -100,6 +101,8 @@ type motionWithObstacles struct {
 	fsSvc   framesystem.Service
 	cameras map[string]camera.Camera
 	logger  logging.Logger
+
+	mem obstacleMemory // what the cameras saw recently, for spots they can't see now
 }
 
 func newMotionWithObstacles(ctx context.Context, deps resource.Dependencies, config resource.Config, logger logging.Logger) (motion.Service, error) {
@@ -216,6 +219,7 @@ func (m *motionWithObstacles) obstacles(ctx context.Context, component string, g
 	}
 
 	var pts []r3.Vector
+	var views []camView
 	for _, name := range m.cfg.Cameras {
 		pc, err := m.cameras[name].NextPointCloud(ctx, nil)
 		if err != nil {
@@ -232,6 +236,9 @@ func (m *motionWithObstacles) obstacles(ctx context.Context, component string, g
 			pts = append(pts, p)
 			return true
 		})
+		if v, ok := m.view(ctx, name, pc); ok {
+			views = append(views, v)
+		}
 	}
 
 	opts := voxelOptions{
@@ -246,8 +253,44 @@ func (m *motionWithObstacles) obstacles(ctx context.Context, component string, g
 	if near != nil {
 		opts.near, opts.maxDist = *near, m.cfg.maxDist()
 	}
-	obs, stats, err := voxelObstacles(pts, opts)
-	return obs, stats, err
+	obs, stats, seen, err := voxelize(pts, opts)
+	if err != nil {
+		return nil, stats, err
+	}
+	remembered := m.mem.update(time.Now(), seen, opts.minPoints, opts.voxel, views)
+	slots := -1
+	if opts.maxObstacles > 0 {
+		slots = opts.maxObstacles - len(obs)
+	}
+	rem, err := rememberedObstacles(remembered, opts, slots)
+	if err != nil {
+		return nil, stats, err
+	}
+	stats.Remembered = len(rem)
+	return append(obs, rem...), stats, nil
+}
+
+// view returns camera name's pose and depth grid for the memory's see-through check. Without intrinsics
+// or a pose, remembered voxels near that camera just age out.
+func (m *motionWithObstacles) view(ctx context.Context, name string, pc pointcloud.PointCloud) (camView, bool) {
+	props, err := m.cameras[name].Properties(ctx)
+	if err != nil || props.IntrinsicParams == nil || props.IntrinsicParams.Width <= 0 || props.IntrinsicParams.Height <= 0 {
+		return camView{}, false
+	}
+	pose, err := m.fsSvc.GetPose(ctx, name, referenceframe.World, nil, nil)
+	if err != nil {
+		return camView{}, false
+	}
+	camPts := make([]r3.Vector, 0, pc.Size())
+	pc.Iterate(0, 0, func(p r3.Vector, _ pointcloud.Data) bool {
+		camPts = append(camPts, p)
+		return true
+	})
+	return camView{
+		worldToCam: spatialmath.PoseInverse(pose.Pose()),
+		intr:       props.IntrinsicParams,
+		depth:      newDepthGrid(props.IntrinsicParams, camPts),
+	}, true
 }
 
 // worldSelfGeometries returns every geometry in the frame system at the current inputs, in the world frame.
@@ -296,13 +339,14 @@ type voxelOptions struct {
 }
 
 type voxelStats struct {
-	Points, Floor, Far, Self, KeepOut, Sparse, Dropped, Obstacles int
+	Points, Floor, Far, Self, KeepOut, Sparse, Dropped, Obstacles, Remembered int
 }
 
 func (s voxelStats) toMap() map[string]interface{} {
 	return map[string]interface{}{
 		"points": s.Points, "below_min_z": s.Floor, "too_far": s.Far, "self": s.Self,
 		"keep_out": s.KeepOut, "sparse_voxels": s.Sparse, "dropped_over_max": s.Dropped, "count": s.Obstacles,
+		"remembered": s.Remembered,
 	}
 }
 
@@ -320,29 +364,31 @@ const voxelZPadMm = 5.0
 // voxelObstacles bins points into voxel boxes, skipping the floor, far points, the robot itself and the
 // keep-out columns. Voxels with fewer than minPoints are noise; past maxObstacles the fullest are kept.
 func voxelObstacles(pts []r3.Vector, o voxelOptions) ([]spatialmath.Geometry, voxelStats, error) {
+	obs, st, _, err := voxelize(pts, o)
+	return obs, st, err
+}
+
+// voxelize is voxelObstacles that also returns every voxel of points that are above the floor and not on
+// the robot, whatever their distance or keep-out column: what the cameras see right now, for the memory.
+func voxelize(pts []r3.Vector, o voxelOptions) ([]spatialmath.Geometry, voxelStats, map[voxelKey]*voxelCell, error) {
 	st := voxelStats{Points: len(pts)}
 	counts := map[voxelKey]*voxelCell{}
+	seen := map[voxelKey]*voxelCell{}
 	r2 := o.keepOutRadius * o.keepOutRadius
 	selfCache := map[voxelKey]bool{}
+	add := func(m map[voxelKey]*voxelCell, k voxelKey, p r3.Vector) {
+		c := m[k]
+		if c == nil {
+			c = &voxelCell{k: k, minZ: p.Z, maxZ: p.Z}
+			m[k] = c
+		}
+		c.n++
+		c.minZ = math.Min(c.minZ, p.Z)
+		c.maxZ = math.Max(c.maxZ, p.Z)
+	}
 	for _, p := range pts {
 		if p.Z < o.minZ {
 			st.Floor++
-			continue
-		}
-		if o.maxDist > 0 && p.Sub(o.near).Norm() > o.maxDist {
-			st.Far++
-			continue
-		}
-		kept := false
-		for _, c := range o.columns {
-			dx, dy := p.X-c.X, p.Y-c.Y
-			if dx*dx+dy*dy <= r2 {
-				kept = true
-				break
-			}
-		}
-		if kept {
-			st.KeepOut++
 			continue
 		}
 		if o.isSelf != nil {
@@ -359,14 +405,24 @@ func voxelObstacles(pts []r3.Vector, o voxelOptions) ([]spatialmath.Geometry, vo
 			}
 		}
 		k := voxelKey{int64(math.Floor(p.X / o.voxel)), int64(math.Floor(p.Y / o.voxel)), int64(math.Floor(p.Z / o.voxel))}
-		c := counts[k]
-		if c == nil {
-			c = &voxelCell{k: k, minZ: p.Z, maxZ: p.Z}
-			counts[k] = c
+		add(seen, k, p)
+		if o.maxDist > 0 && p.Sub(o.near).Norm() > o.maxDist {
+			st.Far++
+			continue
 		}
-		c.n++
-		c.minZ = math.Min(c.minZ, p.Z)
-		c.maxZ = math.Max(c.maxZ, p.Z)
+		kept := false
+		for _, c := range o.columns {
+			dx, dy := p.X-c.X, p.Y-c.Y
+			if dx*dx+dy*dy <= r2 {
+				kept = true
+				break
+			}
+		}
+		if kept {
+			st.KeepOut++
+			continue
+		}
+		add(counts, k, p)
 	}
 
 	cells := make([]*voxelCell, 0, len(counts))
@@ -377,19 +433,7 @@ func voxelObstacles(pts []r3.Vector, o voxelOptions) ([]spatialmath.Geometry, vo
 		}
 		cells = append(cells, c)
 	}
-	sort.Slice(cells, func(i, j int) bool {
-		if cells[i].n != cells[j].n {
-			return cells[i].n > cells[j].n
-		}
-		a, b := cells[i].k, cells[j].k
-		if a.x != b.x {
-			return a.x < b.x
-		}
-		if a.y != b.y {
-			return a.y < b.y
-		}
-		return a.z < b.z
-	})
+	sort.Slice(cells, func(i, j int) bool { return cellLess(cells[i], cells[j]) })
 	if o.maxObstacles > 0 && len(cells) > o.maxObstacles {
 		st.Dropped = len(cells) - o.maxObstacles
 		cells = cells[:o.maxObstacles]
@@ -397,23 +441,14 @@ func voxelObstacles(pts []r3.Vector, o voxelOptions) ([]spatialmath.Geometry, vo
 
 	out := make([]spatialmath.Geometry, 0, len(cells))
 	for i, c := range cells {
-		// Full voxel across, but only as tall as the points in it (plus a little), so a flat table or board
-		// is a thin slab rather than a row of cubes sticking up around the square being grabbed.
-		zLo, zHi := c.minZ-voxelZPadMm, c.maxZ+voxelZPadMm
-		center := r3.Vector{
-			X: (float64(c.k.x) + 0.5) * o.voxel,
-			Y: (float64(c.k.y) + 0.5) * o.voxel,
-			Z: (zLo + zHi) / 2,
-		}
-		dims := r3.Vector{X: o.voxel, Y: o.voxel, Z: zHi - zLo}
-		b, err := spatialmath.NewBox(spatialmath.NewPoseFromPoint(center), dims, fmt.Sprintf("camera-obstacle-%d", i))
+		b, err := cellBox(c, o.voxel, fmt.Sprintf("camera-obstacle-%d", i))
 		if err != nil {
-			return nil, st, err
+			return nil, st, nil, err
 		}
 		out = append(out, b)
 	}
 	st.Obstacles = len(out)
-	return out, st, nil
+	return out, st, seen, nil
 }
 
 // mergeWorldState returns ws with obs added as world-frame obstacles.

@@ -1,39 +1,17 @@
 package touch
 
 import (
-	"sort"
-	"sync"
-	"time"
-
 	"github.com/golang/geo/r3"
 
 	"go.viam.com/rdk/rimage/transform"
 	"go.viam.com/rdk/spatialmath"
 )
 
-// Camera obstacles are only what the cameras see at that moment. On a robot whose camera turns with the
-// body (the G2's head rides on its waist), a move can leave the camera looking away from the table it is
-// about to sweep over. So motion-with-obstacles remembers what it has seen: a voxel stays an obstacle while
-// the cameras can't see that spot, until a camera sees past it (the thing is gone) or it gets
-// older than obstacleMemoryTTL. The world frame is fixed to the base, so after the base drives the memory
-// is off by that much until the cameras look again; the TTL is only a backstop for that.
-const obstacleMemoryTTL = 30 * time.Minute
-
 // seeThroughMarginMm: a camera has to see this far beyond a remembered voxel for it to count as gone.
 const seeThroughMarginMm = 60.0
 
 // depthCellPx is the pixel size of the coarse depth grid used for that check.
 const depthCellPx = 8
-
-type memCell struct {
-	c    voxelCell
-	seen time.Time
-}
-
-type obstacleMemory struct {
-	mu    sync.Mutex
-	cells map[voxelKey]memCell
-}
 
 // camView is one camera's view at this move: where it is, its intrinsics, and how far it can see at each spot.
 type camView struct {
@@ -86,47 +64,6 @@ func (v camView) seesThrough(p r3.Vector) bool {
 		return false
 	}
 	return v.depth.far[i] > c.Z+seeThroughMarginMm
-}
-
-// update stores the cells seen now and returns the remembered ones that aren't seen now but should still
-// count: younger than obstacleMemoryTTL and not seen through by any camera. Expired and seen-through
-// cells are forgotten.
-func (mem *obstacleMemory) update(now time.Time, current map[voxelKey]*voxelCell, minPoints int, voxel float64, views []camView) []voxelCell {
-	mem.mu.Lock()
-	defer mem.mu.Unlock()
-	if mem.cells == nil {
-		mem.cells = map[voxelKey]memCell{}
-	}
-	for k, c := range current {
-		if c.n >= minPoints {
-			mem.cells[k] = memCell{c: *c, seen: now}
-		}
-	}
-	var out []voxelCell
-	for k, mc := range mem.cells {
-		if _, ok := current[k]; ok {
-			continue
-		}
-		if now.Sub(mc.seen) > obstacleMemoryTTL {
-			delete(mem.cells, k)
-			continue
-		}
-		center := cellCenter(mc.c, voxel)
-		gone := false
-		for _, v := range views {
-			if v.seesThrough(center) {
-				gone = true
-				break
-			}
-		}
-		if gone {
-			delete(mem.cells, k)
-			continue
-		}
-		out = append(out, mc.c)
-	}
-	sort.Slice(out, func(i, j int) bool { return cellLess(&out[i], &out[j]) })
-	return out
 }
 
 // rememberedCells drops the remembered cells a move of this component shouldn't avoid: too far, in a

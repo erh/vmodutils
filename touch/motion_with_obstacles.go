@@ -6,7 +6,6 @@ import (
 	"math"
 	"sort"
 	"strings"
-	"time"
 
 	"github.com/golang/geo/r3"
 
@@ -17,6 +16,7 @@ import (
 	"go.viam.com/rdk/resource"
 	"go.viam.com/rdk/robot/framesystem"
 	"go.viam.com/rdk/services/motion"
+	"go.viam.com/rdk/services/worldstatestore"
 	"go.viam.com/rdk/spatialmath"
 
 	"github.com/erh/vmodutils"
@@ -91,7 +91,7 @@ func (c *MotionWithObstaclesConfig) Validate(path string) ([]string, []string, e
 	}
 	deps := []string{motion.Named(c.motionName()).String(), framesystem.PublicServiceName.String()}
 	deps = append(deps, c.Cameras...)
-	return deps, nil, nil
+	return deps, []string{worldstatestore.Named(defaultWorldStateStore).String()}, nil
 }
 
 type motionWithObstacles struct {
@@ -103,7 +103,7 @@ type motionWithObstacles struct {
 	cameras map[string]camera.Camera
 	logger  logging.Logger
 
-	mem obstacleMemory // what the cameras saw recently, for spots they can't see now
+	store *obstacleStore // the machine's world state store, if it has one
 }
 
 func newMotionWithObstacles(ctx context.Context, deps resource.Dependencies, config resource.Config, logger logging.Logger) (motion.Service, error) {
@@ -126,6 +126,9 @@ func newMotionWithObstacles(ctx context.Context, deps resource.Dependencies, con
 	if err != nil {
 		return nil, err
 	}
+	if store, err := worldstatestore.FromDependencies(deps, defaultWorldStateStore); err == nil {
+		m.store = newObstacleStore(store, config.ResourceName().Name, logger)
+	}
 	for _, n := range cfg.Cameras {
 		c, err := camera.FromDependencies(deps, n)
 		if err != nil {
@@ -144,7 +147,12 @@ func (m *motionWithObstacles) Reconfigure(ctx context.Context, deps resource.Dep
 }
 
 // Close doesn't close the wrapped service; the robot owns it.
-func (m *motionWithObstacles) Close(ctx context.Context) error { return nil }
+func (m *motionWithObstacles) Close(ctx context.Context) error {
+	if m.store != nil {
+		m.store.close()
+	}
+	return nil
+}
 
 // Move adds the camera obstacles to the request's world state, plans it with the wrapped service, and
 // runs the plan with all moving components in lockstep (see planAndExecute). Pass extra
@@ -255,11 +263,18 @@ func (m *motionWithObstacles) obstacles(ctx context.Context, component string, g
 		opts.near, opts.maxDist = *near, m.cfg.maxDist()
 	}
 	cells, stats, seen := voxelize(pts, opts)
-	remembered := rememberedCells(m.mem.update(time.Now(), seen, opts.minPoints, opts.voxel, views), opts)
+	var remembered []*voxelCell
+	var others []spatialmath.Geometry
+	if m.store != nil {
+		remembered = rememberedCells(m.store.rememberObstacles(ctx, seen, opts.minPoints, opts.voxel, views), opts)
+		others = m.store.others(ctx, m.fsSvc)
+	}
 	obs, dropped, err := cellsToBoxes(cells, remembered, opts)
 	if err != nil {
 		return nil, stats, err
 	}
+	obs = append(obs, others...)
+	stats.Stored = len(others)
 	stats.Dropped, stats.Obstacles = dropped, len(obs)
 	for _, g := range obs {
 		if strings.HasPrefix(g.Label(), "camera-memory-") {
@@ -338,14 +353,14 @@ type voxelOptions struct {
 }
 
 type voxelStats struct {
-	Points, Floor, Far, Self, KeepOut, Sparse, Dropped, Obstacles, Remembered int
+	Points, Floor, Far, Self, KeepOut, Sparse, Dropped, Obstacles, Remembered, Stored int
 }
 
 func (s voxelStats) toMap() map[string]interface{} {
 	return map[string]interface{}{
 		"points": s.Points, "below_min_z": s.Floor, "too_far": s.Far, "self": s.Self,
 		"keep_out": s.KeepOut, "sparse_voxels": s.Sparse, "dropped_over_max": s.Dropped, "count": s.Obstacles,
-		"remembered": s.Remembered,
+		"remembered": s.Remembered, "store_objects": s.Stored,
 	}
 }
 

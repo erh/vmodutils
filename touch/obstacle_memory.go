@@ -1,7 +1,6 @@
 package touch
 
 import (
-	"fmt"
 	"sort"
 	"sync"
 	"time"
@@ -14,10 +13,11 @@ import (
 
 // Camera obstacles are only what the cameras see at that moment. On a robot whose camera turns with the
 // body (the G2's head rides on its waist), a move can leave the camera looking away from the table it is
-// about to sweep over. So motion-with-obstacles remembers what it has seen: a voxel it saw recently stays an
-// obstacle while the cameras can't see that spot, until a camera sees past it (the thing is gone) or it gets
-// older than obstacleMemoryTTL.
-const obstacleMemoryTTL = 5 * time.Minute
+// about to sweep over. So motion-with-obstacles remembers what it has seen: a voxel stays an obstacle while
+// the cameras can't see that spot, until a camera sees past it (the thing is gone) or it gets
+// older than obstacleMemoryTTL. The world frame is fixed to the base, so after the base drives the memory
+// is off by that much until the cameras look again; the TTL is only a backstop for that.
+const obstacleMemoryTTL = 30 * time.Minute
 
 // seeThroughMarginMm: a camera has to see this far beyond a remembered voxel for it to count as gone.
 const seeThroughMarginMm = 60.0
@@ -129,17 +129,15 @@ func (mem *obstacleMemory) update(now time.Time, current map[voxelKey]*voxelCell
 	return out
 }
 
-// rememberedObstacles turns remembered cells into boxes, skipping the ones a move of this component
-// shouldn't avoid (too far, in a keep-out column, on the robot), up to max boxes.
-func rememberedObstacles(cells []voxelCell, o voxelOptions, max int) ([]spatialmath.Geometry, error) {
-	out := []spatialmath.Geometry{}
+// rememberedCells drops the remembered cells a move of this component shouldn't avoid: too far, in a
+// keep-out column, or on the robot now.
+func rememberedCells(cells []voxelCell, o voxelOptions) []*voxelCell {
+	out := []*voxelCell{}
 	// A remembered voxel counts as in a keep-out column if any of it could be.
 	r := o.keepOutRadius + o.voxel/2
-	for _, c := range cells {
-		if max >= 0 && len(out) >= max {
-			break
-		}
-		p := cellCenter(c, o.voxel)
+	for i := range cells {
+		c := &cells[i]
+		p := cellCenter(*c, o.voxel)
 		if o.maxDist > 0 && p.Sub(o.near).Norm() > o.maxDist {
 			continue
 		}
@@ -157,13 +155,9 @@ func rememberedObstacles(cells []voxelCell, o voxelOptions, max int) ([]spatialm
 		if o.isSelf != nil && o.isSelf(p) {
 			continue
 		}
-		b, err := cellBox(&c, o.voxel, fmt.Sprintf("camera-memory-%d", len(out)))
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, b)
+		out = append(out, c)
 	}
-	return out, nil
+	return out
 }
 
 func cellCenter(c voxelCell, voxel float64) r3.Vector {

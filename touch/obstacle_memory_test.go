@@ -12,8 +12,7 @@ import (
 
 func tableCells(t *testing.T) map[voxelKey]*voxelCell {
 	t.Helper()
-	_, _, seen, err := voxelize(grid(0, 400, 0, 400, 600, 10), voxelOptions{voxel: 40, minPoints: 5, minZ: 30})
-	test.That(t, err, test.ShouldBeNil)
+	_, _, seen := voxelize(grid(0, 400, 0, 400, 600, 10), voxelOptions{voxel: 40, minPoints: 5, minZ: 30})
 	test.That(t, len(seen), test.ShouldBeGreaterThan, 0)
 	return seen
 }
@@ -42,7 +41,7 @@ func TestObstacleMemoryKeepsWhatCameraLooksAwayFrom(t *testing.T) {
 	test.That(t, len(rem), test.ShouldEqual, full(seen, 5))
 
 	// Too old: forgotten.
-	rem = mem.update(t0.Add(obstacleMemoryTTL+2*time.Minute), map[voxelKey]*voxelCell{}, 5, 40, nil)
+	rem = mem.update(t0.Add(obstacleMemoryTTL+time.Minute), map[voxelKey]*voxelCell{}, 5, 40, nil)
 	test.That(t, len(rem), test.ShouldEqual, 0)
 	test.That(t, len(mem.cells), test.ShouldEqual, 0)
 }
@@ -81,19 +80,29 @@ func TestObstacleMemoryForgetsWhatCameraSeesPast(t *testing.T) {
 	test.That(t, len(rem), test.ShouldEqual, full(seen, 5))
 }
 
-func TestRememberedObstaclesFilters(t *testing.T) {
+func TestRememberedCellsFilters(t *testing.T) {
 	cells := []voxelCell{
 		{k: voxelKey{0, 0, 15}, n: 10, minZ: 600, maxZ: 610},   // center (20, 20)
 		{k: voxelKey{10, 0, 15}, n: 10, minZ: 600, maxZ: 610},  // center (420, 20)
 		{k: voxelKey{100, 0, 15}, n: 10, minZ: 600, maxZ: 610}, // 4 m away
 	}
 	o := voxelOptions{voxel: 40, keepOutRadius: 50, columns: []r3.Vector{{X: 20, Y: 20}}, near: r3.Vector{}, maxDist: 1200}
-	obs, err := rememberedObstacles(cells, o, -1)
-	test.That(t, err, test.ShouldBeNil)
-	test.That(t, len(obs), test.ShouldEqual, 1)
-	test.That(t, obs[0].Pose().Point().X, test.ShouldAlmostEqual, 420)
+	kept := rememberedCells(cells, o)
+	test.That(t, len(kept), test.ShouldEqual, 1)
+	test.That(t, cellCenter(*kept[0], 40).X, test.ShouldAlmostEqual, 420)
+}
 
-	obs, err = rememberedObstacles(cells, voxelOptions{voxel: 40}, 2)
+func TestCellsToBoxesKeepsNearestOfBoth(t *testing.T) {
+	// A busy view far from the arm, and a remembered table right next to it.
+	var current []*voxelCell
+	for i := 0; i < 10; i++ {
+		current = append(current, &voxelCell{k: voxelKey{int64(20 + i), 0, 15}, n: 100, minZ: 600, maxZ: 610})
+	}
+	remembered := []*voxelCell{{k: voxelKey{1, 0, 15}, n: 6, minZ: 600, maxZ: 610}}
+	o := voxelOptions{voxel: 40, maxObstacles: 5, near: r3.Vector{X: 60, Y: 20, Z: 700}, maxDist: 1200}
+	obs, dropped, err := cellsToBoxes(current, remembered, o)
 	test.That(t, err, test.ShouldBeNil)
-	test.That(t, len(obs), test.ShouldEqual, 2)
+	test.That(t, len(obs), test.ShouldEqual, 5)
+	test.That(t, dropped, test.ShouldEqual, 6)
+	test.That(t, obs[0].Label(), test.ShouldEqual, "camera-memory-0")
 }

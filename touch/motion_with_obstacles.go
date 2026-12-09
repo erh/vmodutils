@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/golang/geo/r3"
@@ -253,21 +254,19 @@ func (m *motionWithObstacles) obstacles(ctx context.Context, component string, g
 	if near != nil {
 		opts.near, opts.maxDist = *near, m.cfg.maxDist()
 	}
-	obs, stats, seen, err := voxelize(pts, opts)
+	cells, stats, seen := voxelize(pts, opts)
+	remembered := rememberedCells(m.mem.update(time.Now(), seen, opts.minPoints, opts.voxel, views), opts)
+	obs, dropped, err := cellsToBoxes(cells, remembered, opts)
 	if err != nil {
 		return nil, stats, err
 	}
-	remembered := m.mem.update(time.Now(), seen, opts.minPoints, opts.voxel, views)
-	slots := -1
-	if opts.maxObstacles > 0 {
-		slots = opts.maxObstacles - len(obs)
+	stats.Dropped, stats.Obstacles = dropped, len(obs)
+	for _, g := range obs {
+		if strings.HasPrefix(g.Label(), "camera-memory-") {
+			stats.Remembered++
+		}
 	}
-	rem, err := rememberedObstacles(remembered, opts, slots)
-	if err != nil {
-		return nil, stats, err
-	}
-	stats.Remembered = len(rem)
-	return append(obs, rem...), stats, nil
+	return obs, stats, nil
 }
 
 // view returns camera name's pose and depth grid for the memory's see-through check. Without intrinsics
@@ -359,18 +358,21 @@ type voxelCell struct {
 }
 
 // voxelZPadMm is added above and below the points in a voxel.
-const voxelZPadMm = 5.0
+const voxelZPadMm = 15.0
 
 // voxelObstacles bins points into voxel boxes, skipping the floor, far points, the robot itself and the
 // keep-out columns. Voxels with fewer than minPoints are noise; past maxObstacles the fullest are kept.
 func voxelObstacles(pts []r3.Vector, o voxelOptions) ([]spatialmath.Geometry, voxelStats, error) {
-	obs, st, _, err := voxelize(pts, o)
+	cells, st, _ := voxelize(pts, o)
+	obs, dropped, err := cellsToBoxes(cells, nil, o)
+	st.Dropped, st.Obstacles = dropped, len(obs)
 	return obs, st, err
 }
 
-// voxelize is voxelObstacles that also returns every voxel of points that are above the floor and not on
-// the robot, whatever their distance or keep-out column: what the cameras see right now, for the memory.
-func voxelize(pts []r3.Vector, o voxelOptions) ([]spatialmath.Geometry, voxelStats, map[voxelKey]*voxelCell, error) {
+// voxelize returns the obstacle voxels (enough points, past all the filters), and every voxel of points
+// that are above the floor and not on the robot, whatever their distance or keep-out column: what the
+// cameras see right now, for the memory.
+func voxelize(pts []r3.Vector, o voxelOptions) ([]*voxelCell, voxelStats, map[voxelKey]*voxelCell) {
 	st := voxelStats{Points: len(pts)}
 	counts := map[voxelKey]*voxelCell{}
 	seen := map[voxelKey]*voxelCell{}
@@ -433,22 +435,57 @@ func voxelize(pts []r3.Vector, o voxelOptions) ([]spatialmath.Geometry, voxelSta
 		}
 		cells = append(cells, c)
 	}
-	sort.Slice(cells, func(i, j int) bool { return cellLess(cells[i], cells[j]) })
-	if o.maxObstacles > 0 && len(cells) > o.maxObstacles {
-		st.Dropped = len(cells) - o.maxObstacles
-		cells = cells[:o.maxObstacles]
-	}
+	return cells, st, seen
+}
 
-	out := make([]spatialmath.Geometry, 0, len(cells))
-	for i, c := range cells {
-		b, err := cellBox(c, o.voxel, fmt.Sprintf("camera-obstacle-%d", i))
+// cellsToBoxes turns current and remembered obstacle voxels into boxes. Past maxObstacles it keeps the
+// ones nearest the moving component (or the fullest, with no component), from both lists alike, so a busy
+// view can't crowd out a remembered table next to the arm. Returns the boxes and how many were dropped.
+func cellsToBoxes(current []*voxelCell, remembered []*voxelCell, o voxelOptions) ([]spatialmath.Geometry, int, error) {
+	type cand struct {
+		c   *voxelCell
+		mem bool
+	}
+	all := make([]cand, 0, len(current)+len(remembered))
+	for _, c := range current {
+		all = append(all, cand{c, false})
+	}
+	for _, c := range remembered {
+		all = append(all, cand{c, true})
+	}
+	useNear := o.maxDist > 0
+	sort.SliceStable(all, func(i, j int) bool {
+		if useNear {
+			di := cellCenter(*all[i].c, o.voxel).Sub(o.near).Norm()
+			dj := cellCenter(*all[j].c, o.voxel).Sub(o.near).Norm()
+			if di != dj {
+				return di < dj
+			}
+		}
+		return cellLess(all[i].c, all[j].c)
+	})
+	dropped := 0
+	if o.maxObstacles > 0 && len(all) > o.maxObstacles {
+		dropped = len(all) - o.maxObstacles
+		all = all[:o.maxObstacles]
+	}
+	out := make([]spatialmath.Geometry, 0, len(all))
+	nCur, nMem := 0, 0
+	for _, a := range all {
+		name := fmt.Sprintf("camera-obstacle-%d", nCur)
+		if a.mem {
+			name = fmt.Sprintf("camera-memory-%d", nMem)
+			nMem++
+		} else {
+			nCur++
+		}
+		b, err := cellBox(a.c, o.voxel, name)
 		if err != nil {
-			return nil, st, nil, err
+			return nil, 0, err
 		}
 		out = append(out, b)
 	}
-	st.Obstacles = len(out)
-	return out, st, seen, nil
+	return out, dropped, nil
 }
 
 // mergeWorldState returns ws with obs added as world-frame obstacles.

@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"go.viam.com/rdk/components/gripper"
+	"go.viam.com/rdk/grpc"
 	"go.viam.com/rdk/logging"
 	"go.viam.com/rdk/referenceframe"
 	"go.viam.com/rdk/resource"
@@ -106,6 +107,20 @@ func (o *Obstacle) DoCommand(ctx context.Context, cmd map[string]interface{}) (m
 
 func (o *Obstacle) IsMoving(context.Context) (bool, error) {
 	return false, nil
+}
+
+// SetPercentOpen is not supported: an obstacle has no fingers.
+func (o *Obstacle) SetPercentOpen(ctx context.Context, percentOpen float64, extra map[string]interface{}) error {
+	return grpc.UnimplementedError
+}
+
+// PercentOpen is not supported: an obstacle has no fingers.
+func (o *Obstacle) PercentOpen(ctx context.Context, extra map[string]interface{}) (float64, error) {
+	return 0, grpc.UnimplementedError
+}
+
+func (o *Obstacle) Properties(ctx context.Context, extra map[string]interface{}) (gripper.Properties, error) {
+	return gripper.Properties{PercentOpenSupported: false}, nil
 }
 
 func (o *Obstacle) IsHoldingSomething(ctx context.Context, extra map[string]interface{}) (gripper.HoldingStatus, error) {

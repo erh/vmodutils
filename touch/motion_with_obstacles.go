@@ -142,11 +142,12 @@ func (m *motionWithObstacles) Reconfigure(ctx context.Context, deps resource.Dep
 // Close doesn't close the wrapped service; the robot owns it.
 func (m *motionWithObstacles) Close(ctx context.Context) error { return nil }
 
-// Move adds the camera obstacles to the request's world state, then forwards it. Pass extra
-// {"camera_obstacles": false} to skip them for one move.
+// Move adds the camera obstacles to the request's world state, plans it with the wrapped service, and
+// runs the plan with all moving components in lockstep (see planAndExecute). Pass extra
+// {"camera_obstacles": false} to skip the obstacles for one move.
 func (m *motionWithObstacles) Move(ctx context.Context, req motion.MoveReq) (bool, error) {
 	if skip, ok := req.Extra["camera_obstacles"].(bool); ok && !skip {
-		return m.Service.Move(ctx, req)
+		return m.planAndExecute(ctx, req)
 	}
 	var goal *r3.Vector
 	if req.Destination != nil {
@@ -166,7 +167,7 @@ func (m *motionWithObstacles) Move(ctx context.Context, req motion.MoveReq) (boo
 		return false, err
 	}
 	req.WorldState = ws
-	return m.Service.Move(ctx, req)
+	return m.planAndExecute(ctx, req)
 }
 
 // DoCommand {"obstacles": "<component>"} returns what a move of that component would avoid right now, with the

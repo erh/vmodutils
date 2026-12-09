@@ -485,7 +485,8 @@ Each move:
 1. Reads a point cloud from every camera and puts it in the world frame.
 2. Drops points below `min_z_mm` (the floor), farther than `max_distance_mm` from the moving component, within `self_margin_mm` of any robot geometry in the frame system (arms, grippers, held parts), and inside a vertical column of radius `keep_out_radius_mm` around where the component is now and where it's going (so the piece being grabbed and the square under it aren't obstacles).
 3. Bins what's left into `voxel_mm` cells. Each cell becomes a box `voxel_mm` across and only as tall as its points (plus 5 mm each way), so a flat table or board is a thin slab. A cell needs `min_points` points; past `max_obstacles` the fullest are kept.
-4. Adds the boxes as world-frame box obstacles next to any the caller passed, and calls the wrapped service.
+4. Adds the boxes as world-frame box obstacles next to any the caller passed, and plans the move with the wrapped service's `plan` DoCommand.
+5. Runs the plan through the wrapped service's `execute` DoCommand. When the plan moves more than one component (say a body and an arm), it is cut into sub-steps of at most 5° per joint, and each sub-step moves every component at the same time, waiting for all before the next. Builtin motion's own execute moves the components of a step one after another, which leaves the path the planner checked (an arm can reach over a table before the body has leaned, and hit it).
 
 Pass extra `{"camera_obstacles": false}` to skip it for one move.
 

@@ -215,3 +215,16 @@ func TestObstacleStoreLoadsBeforeFirstUse(t *testing.T) {
 	rem := remember(t, s2, map[voxelKey]*voxelCell{}, 5, 40, nil)
 	test.That(t, len(rem), test.ShouldEqual, full(seen, 5))
 }
+
+func TestObstacleStoreSparseViewKeepsStored(t *testing.T) {
+	s, _ := testStore(t)
+	seen := tableCells(t)
+	remember(t, s, seen, 5, 40, nil)
+	// Now each of those spots shows only a stray point: the table is still remembered.
+	sparse := map[voxelKey]*voxelCell{}
+	for k, c := range seen {
+		sparse[k] = &voxelCell{k: k, n: 1, minZ: c.minZ, maxZ: c.minZ}
+	}
+	rem := remember(t, s, sparse, 5, 40, nil)
+	test.That(t, len(rem), test.ShouldEqual, full(seen, 5))
+}

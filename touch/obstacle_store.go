@@ -142,12 +142,32 @@ func (s *obstacleStore) load(ctx context.Context) error {
 		return fmt.Errorf("world state store: %w", err)
 	}
 	fresh := make(map[string]*commonpb.Transform, len(uuids))
+	var failed [][]byte
+	var lastErr error
 	for _, u := range uuids {
 		t, err := s.svc.GetTransform(ctx, u, nil)
 		if err != nil {
-			continue // removed since the list
+			failed = append(failed, u)
+			lastErr = err
+			continue
 		}
 		fresh[string(u)] = t
+	}
+	if len(failed) > 0 {
+		// Fine if they were removed since the list; otherwise the mirror would be missing them.
+		now, err := s.svc.ListUUIDs(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("world state store: %w", err)
+		}
+		still := map[string]bool{}
+		for _, u := range now {
+			still[string(u)] = true
+		}
+		for _, u := range failed {
+			if still[string(u)] {
+				return fmt.Errorf("world state store: reading %q: %w", u, lastErr)
+			}
+		}
 	}
 	s.mu.Lock()
 	s.mirror = fresh
@@ -354,7 +374,9 @@ func (s *obstacleStore) rememberObstacles(
 	var remembered []voxelCell
 	var gone []voxelKey
 	for k, c := range ours {
-		if _, now := seen[k]; now {
+		// Seen now with enough points: the fresh voxel replaces it below. A spot with only a stray
+		// point or two now still counts as unseen.
+		if now, ok := seen[k]; ok && now.n >= minPoints {
 			continue
 		}
 		center := cellCenter(c, voxel)

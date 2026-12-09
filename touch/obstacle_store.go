@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/golang/geo/r3"
 	commonpb "go.viam.com/api/common/v1"
 	pb "go.viam.com/api/service/worldstatestore/v1"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -42,6 +43,7 @@ type obstacleStore struct {
 
 	mu     sync.Mutex
 	mirror map[string]*commonpb.Transform // by uuid
+	ready  bool                           // mirror loaded since the stream last (re)started
 
 	cancel context.CancelFunc
 	done   chan struct{}
@@ -81,8 +83,10 @@ func (s *obstacleStore) follow(ctx context.Context) {
 			}
 			continue
 		}
+		// Changes may have been missed while there was no stream: load the whole store again before the
+		// next use (see load).
 		s.mu.Lock()
-		s.mirror = map[string]*commonpb.Transform{}
+		s.ready = false
 		s.mu.Unlock()
 		for {
 			ch, err := stream.Next()
@@ -115,7 +119,41 @@ func (s *obstacleStore) follow(ctx context.Context) {
 			case pb.TransformChangeType_TRANSFORM_CHANGE_TYPE_UNSPECIFIED:
 			}
 		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(time.Second):
+		}
 	}
+}
+
+// load reads the whole store into the mirror unless that has been done since the stream (re)started, so a
+// move right after a restart or a dropped stream doesn't plan without what the store holds. The stream
+// keeps the mirror current after that.
+func (s *obstacleStore) load(ctx context.Context) error {
+	s.mu.Lock()
+	ready := s.ready
+	s.mu.Unlock()
+	if ready {
+		return nil
+	}
+	uuids, err := s.svc.ListUUIDs(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("world state store: %w", err)
+	}
+	fresh := make(map[string]*commonpb.Transform, len(uuids))
+	for _, u := range uuids {
+		t, err := s.svc.GetTransform(ctx, u, nil)
+		if err != nil {
+			continue // removed since the list
+		}
+		fresh[string(u)] = t
+	}
+	s.mu.Lock()
+	s.mirror = fresh
+	s.ready = true
+	s.mu.Unlock()
+	return nil
 }
 
 func (s *obstacleStore) uuid(k voxelKey) string {
@@ -304,11 +342,14 @@ func protoToMap(t *commonpb.Transform) (map[string]interface{}, error) {
 	return st.AsMap(), nil
 }
 
-// rememberObstacles updates the store with what the cameras see now and returns the stored voxels to plan
-// around that the cameras can't see now, plus everything else in the store.
+// rememberObstacles updates the store with what the cameras see now (only the voxels keep accepts, if
+// given) and returns the stored voxels to plan around that the cameras can't see now.
 func (s *obstacleStore) rememberObstacles(
-	ctx context.Context, seen map[voxelKey]*voxelCell, minPoints int, voxel float64, views []camView,
-) []voxelCell {
+	ctx context.Context, seen map[voxelKey]*voxelCell, minPoints int, voxel float64, views []camView, keep func(r3.Vector) bool,
+) ([]voxelCell, error) {
+	if err := s.load(ctx); err != nil {
+		return nil, err
+	}
 	ours := s.ours()
 	var remembered []voxelCell
 	var gone []voxelKey
@@ -332,12 +373,16 @@ func (s *obstacleStore) rememberObstacles(
 	}
 	fresh := map[voxelKey]*voxelCell{}
 	for k, c := range seen {
-		if c.n >= minPoints {
+		if c.n >= minPoints && (keep == nil || keep(cellCenter(*c, voxel))) {
 			fresh[k] = c
 		}
 	}
 	if err := s.sync(ctx, ours, fresh, gone, voxel); err != nil {
+		// What was read is still right to plan around; the next move tries the write again.
 		s.logger.Warnf("couldn't update the world state store: %v", err)
+		s.mu.Lock()
+		s.ready = false
+		s.mu.Unlock()
 	}
-	return remembered
+	return remembered, nil
 }

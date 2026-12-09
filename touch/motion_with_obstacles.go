@@ -266,7 +266,17 @@ func (m *motionWithObstacles) obstacles(ctx context.Context, component string, g
 	var remembered []*voxelCell
 	var others []spatialmath.Geometry
 	if m.store != nil {
-		remembered = rememberedCells(m.store.rememberObstacles(ctx, seen, opts.minPoints, opts.voxel, views), opts)
+		// Only store what's within reach of a move: not the far side of the room.
+		var keep func(r3.Vector) bool
+		if opts.maxDist > 0 {
+			keep = func(p r3.Vector) bool { return p.Sub(opts.near).Norm() <= 2*opts.maxDist }
+		}
+		stored, err := m.store.rememberObstacles(ctx, seen, opts.minPoints, opts.voxel, views, keep)
+		if err != nil {
+			// Planning without what the store holds could sweep through a table the cameras can't see now.
+			return nil, voxelStats{}, err
+		}
+		remembered = rememberedCells(stored, opts)
 		others = m.store.others(ctx, m.fsSvc)
 	}
 	obs, dropped, err := cellsToBoxes(cells, remembered, opts)

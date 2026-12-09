@@ -8,7 +8,7 @@ import (
 )
 
 // seeThroughMarginMm: a camera has to see this far beyond a remembered voxel for it to count as gone.
-const seeThroughMarginMm = 60.0
+const seeThroughMarginMm = 20.0
 
 // depthCellPx is the pixel size of the coarse depth grid used for that check.
 const depthCellPx = 8

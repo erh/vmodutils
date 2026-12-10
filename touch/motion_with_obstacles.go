@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strings"
 
 	"github.com/golang/geo/r3"
 
@@ -15,6 +16,7 @@ import (
 	"go.viam.com/rdk/resource"
 	"go.viam.com/rdk/robot/framesystem"
 	"go.viam.com/rdk/services/motion"
+	"go.viam.com/rdk/services/worldstatestore"
 	"go.viam.com/rdk/spatialmath"
 
 	"github.com/erh/vmodutils"
@@ -89,7 +91,7 @@ func (c *MotionWithObstaclesConfig) Validate(path string) ([]string, []string, e
 	}
 	deps := []string{motion.Named(c.motionName()).String(), framesystem.PublicServiceName.String()}
 	deps = append(deps, c.Cameras...)
-	return deps, nil, nil
+	return deps, []string{worldstatestore.Named(defaultWorldStateStore).String()}, nil
 }
 
 type motionWithObstacles struct {
@@ -100,6 +102,8 @@ type motionWithObstacles struct {
 	fsSvc   framesystem.Service
 	cameras map[string]camera.Camera
 	logger  logging.Logger
+
+	store *obstacleStore // the machine's world state store, if it has one
 }
 
 func newMotionWithObstacles(ctx context.Context, deps resource.Dependencies, config resource.Config, logger logging.Logger) (motion.Service, error) {
@@ -122,6 +126,9 @@ func newMotionWithObstacles(ctx context.Context, deps resource.Dependencies, con
 	if err != nil {
 		return nil, err
 	}
+	if store, err := worldstatestore.FromDependencies(deps, defaultWorldStateStore); err == nil {
+		m.store = newObstacleStore(store, config.ResourceName().Name, logger)
+	}
 	for _, n := range cfg.Cameras {
 		c, err := camera.FromDependencies(deps, n)
 		if err != nil {
@@ -140,13 +147,19 @@ func (m *motionWithObstacles) Reconfigure(ctx context.Context, deps resource.Dep
 }
 
 // Close doesn't close the wrapped service; the robot owns it.
-func (m *motionWithObstacles) Close(ctx context.Context) error { return nil }
+func (m *motionWithObstacles) Close(ctx context.Context) error {
+	if m.store != nil {
+		m.store.close()
+	}
+	return nil
+}
 
-// Move adds the camera obstacles to the request's world state, then forwards it. Pass extra
-// {"camera_obstacles": false} to skip them for one move.
+// Move adds the camera obstacles to the request's world state, plans it with the wrapped service, and
+// runs the plan with all moving components in lockstep (see planAndExecute). Pass extra
+// {"camera_obstacles": false} to skip the obstacles for one move.
 func (m *motionWithObstacles) Move(ctx context.Context, req motion.MoveReq) (bool, error) {
 	if skip, ok := req.Extra["camera_obstacles"].(bool); ok && !skip {
-		return m.Service.Move(ctx, req)
+		return m.planAndExecute(ctx, req)
 	}
 	var goal *r3.Vector
 	if req.Destination != nil {
@@ -166,7 +179,7 @@ func (m *motionWithObstacles) Move(ctx context.Context, req motion.MoveReq) (boo
 		return false, err
 	}
 	req.WorldState = ws
-	return m.Service.Move(ctx, req)
+	return m.planAndExecute(ctx, req)
 }
 
 // DoCommand {"obstacles": "<component>"} returns what a move of that component would avoid right now, with the
@@ -215,6 +228,7 @@ func (m *motionWithObstacles) obstacles(ctx context.Context, component string, g
 	}
 
 	var pts []r3.Vector
+	var views []camView
 	for _, name := range m.cfg.Cameras {
 		pc, err := m.cameras[name].NextPointCloud(ctx, nil)
 		if err != nil {
@@ -231,6 +245,9 @@ func (m *motionWithObstacles) obstacles(ctx context.Context, component string, g
 			pts = append(pts, p)
 			return true
 		})
+		if v, ok := m.view(ctx, name, pc); ok {
+			views = append(views, v)
+		}
 	}
 
 	opts := voxelOptions{
@@ -245,8 +262,59 @@ func (m *motionWithObstacles) obstacles(ctx context.Context, component string, g
 	if near != nil {
 		opts.near, opts.maxDist = *near, m.cfg.maxDist()
 	}
-	obs, stats, err := voxelObstacles(pts, opts)
-	return obs, stats, err
+	cells, stats, seen := voxelize(pts, opts)
+	var remembered []*voxelCell
+	var others []spatialmath.Geometry
+	if m.store != nil {
+		// Only store what's within reach of a move: not the far side of the room.
+		var keep func(r3.Vector) bool
+		if opts.maxDist > 0 {
+			keep = func(p r3.Vector) bool { return p.Sub(opts.near).Norm() <= 2*opts.maxDist }
+		}
+		stored, err := m.store.rememberObstacles(ctx, seen, opts.minPoints, opts.voxel, views, keep)
+		if err != nil {
+			// Planning without what the store holds could sweep through a table the cameras can't see now.
+			return nil, voxelStats{}, err
+		}
+		remembered = rememberedCells(stored, opts)
+		others = m.store.others(ctx, m.fsSvc)
+	}
+	obs, dropped, err := cellsToBoxes(cells, remembered, opts)
+	if err != nil {
+		return nil, stats, err
+	}
+	obs = append(obs, others...)
+	stats.Stored = len(others)
+	stats.Dropped, stats.Obstacles = dropped, len(obs)
+	for _, g := range obs {
+		if strings.HasPrefix(g.Label(), "camera-memory-") {
+			stats.Remembered++
+		}
+	}
+	return obs, stats, nil
+}
+
+// view returns camera name's pose and depth grid for the memory's see-through check. Without intrinsics
+// or a pose, remembered voxels near that camera just age out.
+func (m *motionWithObstacles) view(ctx context.Context, name string, pc pointcloud.PointCloud) (camView, bool) {
+	props, err := m.cameras[name].Properties(ctx)
+	if err != nil || props.IntrinsicParams == nil || props.IntrinsicParams.Width <= 0 || props.IntrinsicParams.Height <= 0 {
+		return camView{}, false
+	}
+	pose, err := m.fsSvc.GetPose(ctx, name, referenceframe.World, nil, nil)
+	if err != nil {
+		return camView{}, false
+	}
+	camPts := make([]r3.Vector, 0, pc.Size())
+	pc.Iterate(0, 0, func(p r3.Vector, _ pointcloud.Data) bool {
+		camPts = append(camPts, p)
+		return true
+	})
+	return camView{
+		worldToCam: spatialmath.PoseInverse(pose.Pose()),
+		intr:       props.IntrinsicParams,
+		depth:      newDepthGrid(props.IntrinsicParams, camPts),
+	}, true
 }
 
 // worldSelfGeometries returns every geometry in the frame system at the current inputs, in the world frame.
@@ -295,13 +363,14 @@ type voxelOptions struct {
 }
 
 type voxelStats struct {
-	Points, Floor, Far, Self, KeepOut, Sparse, Dropped, Obstacles int
+	Points, Floor, Far, Self, KeepOut, Sparse, Dropped, Obstacles, Remembered, Stored int
 }
 
 func (s voxelStats) toMap() map[string]interface{} {
 	return map[string]interface{}{
 		"points": s.Points, "below_min_z": s.Floor, "too_far": s.Far, "self": s.Self,
 		"keep_out": s.KeepOut, "sparse_voxels": s.Sparse, "dropped_over_max": s.Dropped, "count": s.Obstacles,
+		"remembered": s.Remembered, "store_objects": s.Stored,
 	}
 }
 
@@ -314,34 +383,39 @@ type voxelCell struct {
 }
 
 // voxelZPadMm is added above and below the points in a voxel.
-const voxelZPadMm = 5.0
+const voxelZPadMm = 15.0
 
 // voxelObstacles bins points into voxel boxes, skipping the floor, far points, the robot itself and the
 // keep-out columns. Voxels with fewer than minPoints are noise; past maxObstacles the fullest are kept.
 func voxelObstacles(pts []r3.Vector, o voxelOptions) ([]spatialmath.Geometry, voxelStats, error) {
+	cells, st, _ := voxelize(pts, o)
+	obs, dropped, err := cellsToBoxes(cells, nil, o)
+	st.Dropped, st.Obstacles = dropped, len(obs)
+	return obs, st, err
+}
+
+// voxelize returns the obstacle voxels (enough points, past all the filters), and every voxel of points
+// that are above the floor and not on the robot, whatever their distance or keep-out column: what the
+// cameras see right now, for the memory.
+func voxelize(pts []r3.Vector, o voxelOptions) ([]*voxelCell, voxelStats, map[voxelKey]*voxelCell) {
 	st := voxelStats{Points: len(pts)}
 	counts := map[voxelKey]*voxelCell{}
+	seen := map[voxelKey]*voxelCell{}
 	r2 := o.keepOutRadius * o.keepOutRadius
 	selfCache := map[voxelKey]bool{}
+	add := func(m map[voxelKey]*voxelCell, k voxelKey, p r3.Vector) {
+		c := m[k]
+		if c == nil {
+			c = &voxelCell{k: k, minZ: p.Z, maxZ: p.Z}
+			m[k] = c
+		}
+		c.n++
+		c.minZ = math.Min(c.minZ, p.Z)
+		c.maxZ = math.Max(c.maxZ, p.Z)
+	}
 	for _, p := range pts {
 		if p.Z < o.minZ {
 			st.Floor++
-			continue
-		}
-		if o.maxDist > 0 && p.Sub(o.near).Norm() > o.maxDist {
-			st.Far++
-			continue
-		}
-		kept := false
-		for _, c := range o.columns {
-			dx, dy := p.X-c.X, p.Y-c.Y
-			if dx*dx+dy*dy <= r2 {
-				kept = true
-				break
-			}
-		}
-		if kept {
-			st.KeepOut++
 			continue
 		}
 		if o.isSelf != nil {
@@ -358,14 +432,24 @@ func voxelObstacles(pts []r3.Vector, o voxelOptions) ([]spatialmath.Geometry, vo
 			}
 		}
 		k := voxelKey{int64(math.Floor(p.X / o.voxel)), int64(math.Floor(p.Y / o.voxel)), int64(math.Floor(p.Z / o.voxel))}
-		c := counts[k]
-		if c == nil {
-			c = &voxelCell{k: k, minZ: p.Z, maxZ: p.Z}
-			counts[k] = c
+		add(seen, k, p)
+		if o.maxDist > 0 && p.Sub(o.near).Norm() > o.maxDist {
+			st.Far++
+			continue
 		}
-		c.n++
-		c.minZ = math.Min(c.minZ, p.Z)
-		c.maxZ = math.Max(c.maxZ, p.Z)
+		kept := false
+		for _, c := range o.columns {
+			dx, dy := p.X-c.X, p.Y-c.Y
+			if dx*dx+dy*dy <= r2 {
+				kept = true
+				break
+			}
+		}
+		if kept {
+			st.KeepOut++
+			continue
+		}
+		add(counts, k, p)
 	}
 
 	cells := make([]*voxelCell, 0, len(counts))
@@ -376,43 +460,57 @@ func voxelObstacles(pts []r3.Vector, o voxelOptions) ([]spatialmath.Geometry, vo
 		}
 		cells = append(cells, c)
 	}
-	sort.Slice(cells, func(i, j int) bool {
-		if cells[i].n != cells[j].n {
-			return cells[i].n > cells[j].n
-		}
-		a, b := cells[i].k, cells[j].k
-		if a.x != b.x {
-			return a.x < b.x
-		}
-		if a.y != b.y {
-			return a.y < b.y
-		}
-		return a.z < b.z
-	})
-	if o.maxObstacles > 0 && len(cells) > o.maxObstacles {
-		st.Dropped = len(cells) - o.maxObstacles
-		cells = cells[:o.maxObstacles]
-	}
+	return cells, st, seen
+}
 
-	out := make([]spatialmath.Geometry, 0, len(cells))
-	for i, c := range cells {
-		// Full voxel across, but only as tall as the points in it (plus a little), so a flat table or board
-		// is a thin slab rather than a row of cubes sticking up around the square being grabbed.
-		zLo, zHi := c.minZ-voxelZPadMm, c.maxZ+voxelZPadMm
-		center := r3.Vector{
-			X: (float64(c.k.x) + 0.5) * o.voxel,
-			Y: (float64(c.k.y) + 0.5) * o.voxel,
-			Z: (zLo + zHi) / 2,
+// cellsToBoxes turns current and remembered obstacle voxels into boxes. Past maxObstacles it keeps the
+// ones nearest the moving component (or the fullest, with no component), from both lists alike, so a busy
+// view can't crowd out a remembered table next to the arm. Returns the boxes and how many were dropped.
+func cellsToBoxes(current []*voxelCell, remembered []*voxelCell, o voxelOptions) ([]spatialmath.Geometry, int, error) {
+	type cand struct {
+		c   *voxelCell
+		mem bool
+	}
+	all := make([]cand, 0, len(current)+len(remembered))
+	for _, c := range current {
+		all = append(all, cand{c, false})
+	}
+	for _, c := range remembered {
+		all = append(all, cand{c, true})
+	}
+	useNear := o.maxDist > 0
+	sort.SliceStable(all, func(i, j int) bool {
+		if useNear {
+			di := cellCenter(*all[i].c, o.voxel).Sub(o.near).Norm()
+			dj := cellCenter(*all[j].c, o.voxel).Sub(o.near).Norm()
+			if di != dj {
+				return di < dj
+			}
 		}
-		dims := r3.Vector{X: o.voxel, Y: o.voxel, Z: zHi - zLo}
-		b, err := spatialmath.NewBox(spatialmath.NewPoseFromPoint(center), dims, fmt.Sprintf("camera-obstacle-%d", i))
+		return cellLess(all[i].c, all[j].c)
+	})
+	dropped := 0
+	if o.maxObstacles > 0 && len(all) > o.maxObstacles {
+		dropped = len(all) - o.maxObstacles
+		all = all[:o.maxObstacles]
+	}
+	out := make([]spatialmath.Geometry, 0, len(all))
+	nCur, nMem := 0, 0
+	for _, a := range all {
+		name := fmt.Sprintf("camera-obstacle-%d", nCur)
+		if a.mem {
+			name = fmt.Sprintf("camera-memory-%d", nMem)
+			nMem++
+		} else {
+			nCur++
+		}
+		b, err := cellBox(a.c, o.voxel, name)
 		if err != nil {
-			return nil, st, err
+			return nil, 0, err
 		}
 		out = append(out, b)
 	}
-	st.Obstacles = len(out)
-	return out, st, nil
+	return out, dropped, nil
 }
 
 // mergeWorldState returns ws with obs added as world-frame obstacles.

@@ -1,0 +1,133 @@
+package touch
+
+import (
+	"github.com/golang/geo/r3"
+
+	"go.viam.com/rdk/rimage/transform"
+	"go.viam.com/rdk/spatialmath"
+)
+
+// seeThroughMarginMm: a camera has to see this far beyond a remembered voxel for it to count as gone.
+const seeThroughMarginMm = 20.0
+
+// depthCellPx is the pixel size of the coarse depth grid used for that check.
+const depthCellPx = 8
+
+// camView is one camera's view at this move: where it is, its intrinsics, and how far it can see at each spot.
+type camView struct {
+	worldToCam spatialmath.Pose
+	intr       *transform.PinholeCameraIntrinsics
+	depth      depthGrid
+}
+
+// depthGrid holds, per depthCellPx x depthCellPx block of the image, the farthest depth seen there.
+type depthGrid struct {
+	w, h int
+	far  []float64 // 0 = nothing seen
+}
+
+func newDepthGrid(intr *transform.PinholeCameraIntrinsics, camPts []r3.Vector) depthGrid {
+	g := depthGrid{w: (intr.Width + depthCellPx - 1) / depthCellPx, h: (intr.Height + depthCellPx - 1) / depthCellPx}
+	g.far = make([]float64, g.w*g.h)
+	for _, p := range camPts {
+		if i, ok := g.index(intr, p); ok && p.Z > g.far[i] {
+			g.far[i] = p.Z
+		}
+	}
+	return g
+}
+
+func (g depthGrid) index(intr *transform.PinholeCameraIntrinsics, p r3.Vector) (int, bool) {
+	if p.Z <= 0 {
+		return 0, false
+	}
+	u := intr.Fx*p.X/p.Z + intr.Ppx
+	v := intr.Fy*p.Y/p.Z + intr.Ppy
+	if u < 0 || v < 0 || u >= float64(intr.Width) || v >= float64(intr.Height) {
+		return 0, false
+	}
+	x, y := int(u)/depthCellPx, int(v)/depthCellPx
+	if x >= g.w || y >= g.h {
+		return 0, false
+	}
+	return y*g.w + x, true
+}
+
+// seesThrough reports whether the camera currently sees something well beyond world point p.
+func (v camView) seesThrough(p r3.Vector) bool {
+	if v.intr == nil || v.worldToCam == nil {
+		return false
+	}
+	c := spatialmath.Compose(v.worldToCam, spatialmath.NewPoseFromPoint(p)).Point()
+	i, ok := v.depth.index(v.intr, c)
+	if !ok {
+		return false
+	}
+	return v.depth.far[i] > c.Z+seeThroughMarginMm
+}
+
+// rememberedCells drops the remembered cells a move of this component shouldn't avoid: too far, in a
+// keep-out column, or on the robot now.
+func rememberedCells(cells []voxelCell, o voxelOptions) []*voxelCell {
+	out := []*voxelCell{}
+	// A remembered voxel counts as in a keep-out column if any of it could be.
+	r := o.keepOutRadius + o.voxel/2
+	for i := range cells {
+		c := &cells[i]
+		p := cellCenter(*c, o.voxel)
+		if o.maxDist > 0 && p.Sub(o.near).Norm() > o.maxDist {
+			continue
+		}
+		inColumn := false
+		for _, col := range o.columns {
+			dx, dy := p.X-col.X, p.Y-col.Y
+			if dx*dx+dy*dy <= r*r {
+				inColumn = true
+				break
+			}
+		}
+		if inColumn {
+			continue
+		}
+		if o.isSelf != nil && o.isSelf(p) {
+			continue
+		}
+		out = append(out, c)
+	}
+	return out
+}
+
+func cellCenter(c voxelCell, voxel float64) r3.Vector {
+	return r3.Vector{
+		X: (float64(c.k.x) + 0.5) * voxel,
+		Y: (float64(c.k.y) + 0.5) * voxel,
+		Z: (c.minZ + c.maxZ) / 2,
+	}
+}
+
+// cellLess orders fullest first, then by position, so results are stable.
+func cellLess(a, b *voxelCell) bool {
+	if a.n != b.n {
+		return a.n > b.n
+	}
+	if a.k.x != b.k.x {
+		return a.k.x < b.k.x
+	}
+	if a.k.y != b.k.y {
+		return a.k.y < b.k.y
+	}
+	return a.k.z < b.k.z
+}
+
+func cellBox(c *voxelCell, voxel float64, name string) (spatialmath.Geometry, error) {
+	// Full voxel across, but only as tall as the points in it (plus a little), so a flat table or board
+	// is a thin slab rather than a row of cubes sticking up around the square being grabbed.
+	zLo, zHi := c.minZ-voxelZPadMm, c.maxZ+voxelZPadMm
+	center := r3.Vector{
+		X: (float64(c.k.x) + 0.5) * voxel,
+		Y: (float64(c.k.y) + 0.5) * voxel,
+		Z: (zLo + zHi) / 2,
+	}
+	dims := r3.Vector{X: voxel, Y: voxel, Z: zHi - zLo}
+	return spatialmath.NewBox(spatialmath.NewPoseFromPoint(center), dims, name)
+}

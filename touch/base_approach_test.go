@@ -30,7 +30,13 @@ func TestPlanApproachStepMovesThenStops(t *testing.T) {
 	test.That(t, s.Done, test.ShouldBeFalse)
 	test.That(t, s.SpinDeg, test.ShouldEqual, 0)
 	test.That(t, s.MoveMm, test.ShouldEqual, 300)
+	test.That(t, s.SpeedMmPerSec, test.ShouldEqual, 0)
 	test.That(t, s.ClearanceMm, test.ShouldAlmostEqual, 1700)
+
+	// the incident on G2-Genie: 427 mm clear with a 200 mm stop is a short, slow step, not 227 mm
+	s = planApproachStep(&BaseApproachConfig{StopDistanceMm: 200}, testFootprint, nil, 0, wall(727), wall(727))
+	test.That(t, s.MoveMm, test.ShouldEqual, 80)
+	test.That(t, s.SpeedMmPerSec, test.ShouldEqual, 40)
 
 	// table 500mm ahead of origin = 200 clearance: move 50 to leave 150
 	table = wall(500)
@@ -51,7 +57,8 @@ func TestPlanApproachStepObstacleInWay(t *testing.T) {
 	obstacles := append([]r3.Vector{{X: 700, Y: 100, Z: 400}}, table...)
 	s := planApproachStep(cfg, testFootprint, nil, 0, table, obstacles)
 	test.That(t, s.ClearanceMm, test.ShouldAlmostEqual, 400)
-	test.That(t, s.MoveMm, test.ShouldEqual, 250)
+	test.That(t, s.MoveMm, test.ShouldEqual, 80)
+	test.That(t, s.SpeedMmPerSec, test.ShouldEqual, 40)
 
 	// an obstacle off to the side of the corridor doesn't limit forward motion
 	obstacles = append([]r3.Vector{{X: 700, Y: 600, Z: 400}}, table...)
@@ -94,7 +101,7 @@ func TestPlanApproachStepLostTarget(t *testing.T) {
 	// lost the target but something is close ahead (probably the target): keep going
 	s := planApproachStep(cfg, testFootprint, nil, 0, nil, wall(700))
 	test.That(t, s.Done, test.ShouldBeFalse)
-	test.That(t, s.MoveMm, test.ShouldEqual, 250)
+	test.That(t, s.MoveMm, test.ShouldEqual, 80)
 
 	// lost the target and nothing ahead: stop
 	s = planApproachStep(cfg, testFootprint, nil, 0, nil, nil)
@@ -132,7 +139,7 @@ func TestPlanApproachStepBodyProfile(t *testing.T) {
 	s = planApproachStep(cfg, fp, []bodySlab{base, torso}, 0, table, table)
 	test.That(t, s.ClearanceMm, test.ShouldAlmostEqual, 400)
 	test.That(t, s.LimitedBy, test.ShouldEqual, "torso")
-	test.That(t, s.MoveMm, test.ShouldEqual, 250)
+	test.That(t, s.MoveMm, test.ShouldEqual, 80)
 
 	// grippers hanging forward to x=450, just above the table: they set the limit (50 mm, so stop)
 	grippers := bodySlab{Name: "gripper", Front: 450, Back: 350, Left: 250, Right: -250, Bottom: 640, Top: 800}

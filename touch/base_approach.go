@@ -428,7 +428,11 @@ func (ba *BaseApproach) approach(ctx context.Context) (map[string]interface{}, e
 			continue
 		}
 		if step.MoveMm > 0 {
-			if err := ba.base.MoveStraight(ctx, int(step.MoveMm), ba.cfg.speed(), nil); err != nil {
+			speed := ba.cfg.speed()
+			if step.SpeedMmPerSec > 0 {
+				speed = step.SpeedMmPerSec
+			}
+			if err := ba.base.MoveStraight(ctx, int(step.MoveMm), speed, nil); err != nil {
 				return map[string]interface{}{"moved_mm": movedMm, "spun_deg": spunDeg}, err
 			}
 			movedMm += step.MoveMm
@@ -734,8 +738,9 @@ type approachStep struct {
 	Done   bool
 	Reason string
 
-	SpinDeg float64
-	MoveMm  float64
+	SpinDeg       float64
+	MoveMm        float64
+	SpeedMmPerSec float64 // 0 means the configured speed
 
 	TargetSeen       bool
 	TargetBearingDeg float64
@@ -975,5 +980,21 @@ func planApproachStep(cfg *BaseApproachConfig, fp Footprint, body []bodySlab, sw
 	}
 	step.MoveMm = math.Floor(math.Min(allowed, cfg.maxStep()))
 	step.Reason = "moving toward target"
+	if allowed <= finalApproachMm {
+		// A base keeps rolling for a bit after it is told to stop, so near the stop point take short,
+		// slow steps and look again after each one.
+		step.MoveMm = math.Floor(math.Min(allowed, finalStepMm))
+		step.SpeedMmPerSec = math.Min(cfg.speed(), finalSpeedMmPerSec)
+		step.Reason = "creeping toward target"
+	}
 	return step
 }
+
+const (
+	// finalApproachMm is how close to the stop point the base starts taking short, slow steps.
+	finalApproachMm = 400
+	// finalStepMm is the longest forward step within finalApproachMm of the stop point.
+	finalStepMm = 80
+	// finalSpeedMmPerSec is the fastest forward speed within finalApproachMm of the stop point.
+	finalSpeedMmPerSec = 40
+)

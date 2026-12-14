@@ -6,34 +6,41 @@ import (
 	"fmt"
 	"math"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/golang/geo/r3"
 
 	"go.viam.com/rdk/components/base"
 	"go.viam.com/rdk/components/camera"
-	toggleswitch "go.viam.com/rdk/components/switch"
 	"go.viam.com/rdk/logging"
 	"go.viam.com/rdk/pointcloud"
 	"go.viam.com/rdk/referenceframe"
 	"go.viam.com/rdk/resource"
 	"go.viam.com/rdk/robot/framesystem"
+	"go.viam.com/rdk/services/task"
 	"go.viam.com/rdk/services/vision"
 	"go.viam.com/rdk/spatialmath"
 
 	"github.com/erh/vmodutils"
 )
 
-// BaseApproachModel drives a base toward a detected object (e.g. a table) until it is as close as it can
-// safely get, using a list of lidars and cameras to watch for obstacles.
+// BaseApproachModel is a task that drives a base toward a detected object (e.g. a table) until it is as
+// close as it can safely get, using a list of lidars and cameras to watch for obstacles.
 var BaseApproachModel = vmodutils.NamespaceFamily.WithModel("base-approach")
 
+// Outcomes of a base-approach run, besides the shared task outcomes.
+const (
+	// OutcomeNoTarget means the target was never seen, so the base didn't move.
+	OutcomeNoTarget = "no_target"
+	// OutcomeMaxIterations means max_iterations steps ran out before the base got as close as it could.
+	OutcomeMaxIterations = "max_iterations"
+)
+
 func init() {
-	resource.RegisterComponent(
-		toggleswitch.API,
+	resource.RegisterService(
+		task.API,
 		BaseApproachModel,
-		resource.Registration[toggleswitch.Switch, *BaseApproachConfig]{
+		resource.Registration[task.Service, *BaseApproachConfig]{
 			Constructor: newBaseApproach,
 		})
 }
@@ -194,8 +201,11 @@ type namedCamera struct {
 	cam  camera.Camera
 }
 
+// BaseApproach is the base-approach task. Run drives the base until it can't safely get any closer; Stop
+// (or cancelling Run) stops the base.
 type BaseApproach struct {
 	resource.AlwaysRebuild
+	*task.Runner
 
 	name   resource.Name
 	cfg    *BaseApproachConfig
@@ -207,15 +217,9 @@ type BaseApproach struct {
 	fsSvc   framesystem.Service
 	sensors []namedCamera
 	toLocal func(r3.Vector) r3.Vector
-
-	mu      sync.Mutex
-	running bool
-	cancel  context.CancelFunc
-	done    chan struct{}
-	last    map[string]interface{}
 }
 
-func newBaseApproach(ctx context.Context, deps resource.Dependencies, config resource.Config, logger logging.Logger) (toggleswitch.Switch, error) {
+func newBaseApproach(ctx context.Context, deps resource.Dependencies, config resource.Config, logger logging.Logger) (task.Service, error) {
 	conf, err := resource.NativeConfig[*BaseApproachConfig](config)
 	if err != nil {
 		return nil, err
@@ -225,8 +229,8 @@ func newBaseApproach(ctx context.Context, deps resource.Dependencies, config res
 		name:   config.ResourceName(),
 		cfg:    conf,
 		logger: logger,
-		last:   map[string]interface{}{"state": "idle"},
 	}
+	ba.Runner = task.NewRunner(ba.run)
 
 	ba.toLocal, err = forwardTransform(conf.ForwardAxis)
 	if err != nil {
@@ -265,103 +269,14 @@ func (ba *BaseApproach) Name() resource.Name {
 	return ba.name
 }
 
+// Status reports whether a run is in flight; GetTaskStatus has the details.
 func (ba *BaseApproach) Status(ctx context.Context) (map[string]interface{}, error) {
-	return ba.lastStatus(), nil
+	return taskStatusMap(ctx, ba.Runner)
 }
 
-func (ba *BaseApproach) lastStatus() map[string]interface{} {
-	ba.mu.Lock()
-	defer ba.mu.Unlock()
-	out := map[string]interface{}{}
-	for k, v := range ba.last {
-		out[k] = v
-	}
-	out["running"] = ba.running
-	return out
-}
-
-func (ba *BaseApproach) setStatus(m map[string]interface{}) {
-	ba.mu.Lock()
-	defer ba.mu.Unlock()
-	ba.last = m
-}
-
-func (ba *BaseApproach) GetPosition(ctx context.Context, extra map[string]interface{}) (uint32, error) {
-	ba.mu.Lock()
-	defer ba.mu.Unlock()
-	if ba.running {
-		return 1, nil
-	}
-	return 0, nil
-}
-
-func (ba *BaseApproach) GetNumberOfPositions(ctx context.Context, extra map[string]interface{}) (uint32, []string, error) {
-	return 2, []string{"stop", "approach"}, nil
-}
-
-// SetPosition 1 starts an approach in the background, 0 stops it.
-func (ba *BaseApproach) SetPosition(ctx context.Context, position uint32, extra map[string]interface{}) error {
-	switch position {
-	case 0:
-		return ba.stop(ctx)
-	case 1:
-		return ba.start()
-	default:
-		return fmt.Errorf("bad position: %d", position)
-	}
-}
-
-func (ba *BaseApproach) start() error {
-	ba.mu.Lock()
-	defer ba.mu.Unlock()
-	if ba.running {
-		return errors.New("approach already running")
-	}
-	runCtx, cancel := context.WithCancel(context.Background())
-	ba.running = true
-	ba.cancel = cancel
-	ba.done = make(chan struct{})
-	ba.last = map[string]interface{}{"state": "running"}
-	go func() {
-		defer close(ba.done)
-		res, err := ba.approach(runCtx)
-		if err != nil {
-			ba.logger.Warnf("approach failed: %v", err)
-			res["state"] = "error"
-			res["error"] = err.Error()
-		}
-		ba.mu.Lock()
-		ba.running = false
-		ba.last = res
-		ba.mu.Unlock()
-	}()
-	return nil
-}
-
-func (ba *BaseApproach) stop(ctx context.Context) error {
-	ba.mu.Lock()
-	cancel, done := ba.cancel, ba.done
-	ba.mu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-	err := ba.base.Stop(ctx, nil)
-	if done != nil {
-		select {
-		case <-done:
-		case <-ctx.Done():
-		}
-	}
-	return err
-}
-
+// Close stops a run in flight, which stops the base.
 func (ba *BaseApproach) Close(ctx context.Context) error {
-	ba.mu.Lock()
-	running := ba.running
-	ba.mu.Unlock()
-	if running {
-		return ba.stop(ctx)
-	}
+	ba.Cancel()
 	return nil
 }
 
@@ -378,21 +293,41 @@ func (ba *BaseApproach) DoCommand(ctx context.Context, cmd map[string]interface{
 			return nil, err
 		}
 		return step.toMap(), nil
-	case cmd["approach"] == true:
-		// run synchronously
-		return ba.approach(ctx)
-	case cmd["start"] == true:
-		return nil, ba.start()
-	case cmd["stop"] == true:
-		return nil, ba.stop(ctx)
-	case cmd["status"] == true:
-		return ba.lastStatus(), nil
 	}
 	return nil, fmt.Errorf("unknown command %v", cmd)
 }
 
+// errNoTarget wraps errors for a target that can't be found; runs end with OutcomeNoTarget for it.
+var errNoTarget = errors.New("target not seen")
+
+// run is the task body: approach, then turn how it ended into an outcome. A cancelled run stops the base.
+func (ba *BaseApproach) run(ctx context.Context, input map[string]interface{}, report task.ProgressFunc) (task.Result, error) {
+	out, err := ba.approach(ctx, report)
+	if ctx.Err() != nil {
+		// the base may still be coasting through a step that was cut short
+		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if stopErr := ba.base.Stop(stopCtx, nil); stopErr != nil {
+			ba.logger.Warnf("stopping base after cancel: %v", stopErr)
+		}
+		return task.Result{Outcome: task.OutcomeCancelled, Output: out}, nil
+	}
+	if errors.Is(err, errNoTarget) {
+		out["error"] = err.Error()
+		return task.Result{Outcome: OutcomeNoTarget, Output: out}, nil
+	}
+	if err != nil {
+		return task.Result{}, err
+	}
+	outcome := task.OutcomeDone
+	if out["done"] != true {
+		outcome = OutcomeMaxIterations
+	}
+	return task.Result{Outcome: outcome, Output: out}, nil
+}
+
 // approach loops look -> spin or move until it can't safely get any closer.
-func (ba *BaseApproach) approach(ctx context.Context) (map[string]interface{}, error) {
+func (ba *BaseApproach) approach(ctx context.Context, report task.ProgressFunc) (map[string]interface{}, error) {
 	start := time.Now()
 	fp, err := ba.footprint(ctx)
 	if err != nil {
@@ -415,6 +350,7 @@ func (ba *BaseApproach) approach(ctx context.Context) (map[string]interface{}, e
 		}
 		seenTarget = seenTarget || seen
 		ba.logger.Infof("approach step %d: %s", i, step)
+		report(task.Progress{Message: approachProgress(i, step)})
 
 		if step.Done {
 			break
@@ -441,14 +377,21 @@ func (ba *BaseApproach) approach(ctx context.Context) (map[string]interface{}, e
 	}
 
 	res := step.toMap()
-	res["state"] = "done"
 	res["moved_mm"] = movedMm
 	res["spun_deg"] = spunDeg
 	res["seconds"] = time.Since(start).Seconds()
-	if !step.Done {
-		res["state"] = "max_iterations"
-	}
 	return res, nil
+}
+
+func approachProgress(i int, step approachStep) string {
+	switch {
+	case step.Done:
+		return fmt.Sprintf("step %d: done (%s)", i, step.Reason)
+	case step.SpinDeg != 0:
+		return fmt.Sprintf("step %d: spinning %.1f deg toward the target", i, step.SpinDeg)
+	default:
+		return fmt.Sprintf("step %d: moving %.0f mm, target %.0f mm away", i, step.MoveMm, step.TargetDistMm)
+	}
 }
 
 // look gathers the target and obstacle points and decides on the next step.
@@ -481,7 +424,7 @@ func (ba *BaseApproach) look(ctx context.Context, fp Footprint, seenBefore bool,
 	if !seen {
 		target = nil
 		if !seenBefore {
-			return approachStep{}, false, fmt.Errorf("cannot see a %q from %s", ba.cfg.Label, ba.cfg.Camera)
+			return approachStep{}, false, fmt.Errorf("%w: cannot see a %q from %s", errNoTarget, ba.cfg.Label, ba.cfg.Camera)
 		}
 	}
 

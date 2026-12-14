@@ -7,18 +7,18 @@ import (
 	"math"
 	"sort"
 	"strings"
-	"sync"
+	"time"
 
 	"github.com/golang/geo/r3"
 
 	"go.viam.com/rdk/components/arm"
 	"go.viam.com/rdk/components/camera"
-	toggleswitch "go.viam.com/rdk/components/switch"
 	"go.viam.com/rdk/logging"
 	"go.viam.com/rdk/pointcloud"
 	"go.viam.com/rdk/referenceframe"
 	"go.viam.com/rdk/resource"
 	"go.viam.com/rdk/robot/framesystem"
+	"go.viam.com/rdk/services/task"
 	"go.viam.com/rdk/services/vision"
 	"go.viam.com/rdk/spatialmath"
 	"go.viam.com/rdk/vision/objectdetection"
@@ -26,16 +26,27 @@ import (
 	"github.com/erh/vmodutils"
 )
 
-// CameraAimModel moves some joints (e.g. a robot's head and waist) so a detected object lands at a chosen
+// CameraAimModel is a task that moves some joints (e.g. a robot's head and waist) so a detected object lands at a chosen
 // spot in a camera's image, optionally at a chosen distance. Joint values are found numerically through the
 // frame system, so nothing robot-specific is baked in.
 var CameraAimModel = vmodutils.NamespaceFamily.WithModel("camera-aim")
 
+// Outcomes of a camera-aim run, besides the shared task outcomes.
+const (
+	// OutcomeOutOfReach means the joints can't bring the view any closer to the goal within their limits.
+	OutcomeOutOfReach = "out_of_reach"
+	// OutcomeUnsafe means the only move that would help puts a keep_clear frame too close to the target,
+	// so nothing moved.
+	OutcomeUnsafe = "unsafe"
+	// OutcomeNoTarget (shared with base-approach) means the target wasn't found, so nothing moved.
+	// OutcomeMaxIterations (shared with base-approach) means max_iterations ran out before it was on target.
+)
+
 func init() {
-	resource.RegisterComponent(
-		toggleswitch.API,
+	resource.RegisterService(
+		task.API,
 		CameraAimModel,
-		resource.Registration[toggleswitch.Switch, *CameraAimConfig]{
+		resource.Registration[task.Service, *CameraAimConfig]{
 			Constructor: newCameraAim,
 		},
 	)
@@ -154,8 +165,10 @@ func (c *CameraAimConfig) Validate(path string) ([]string, []string, error) {
 	return deps, nil, nil
 }
 
+// CameraAim is the camera-aim task. Run aims; Stop (or cancelling Run) stops the arms.
 type CameraAim struct {
 	resource.AlwaysRebuild
+	*task.Runner
 
 	name   resource.Name
 	cfg    *CameraAimConfig
@@ -166,14 +179,9 @@ type CameraAim struct {
 	vision       vision.Service
 	fsSvc        framesystem.Service
 	arms         map[string]arm.Arm
-
-	mu   sync.Mutex
-	busy bool
-	pos  uint32
-	last map[string]interface{}
 }
 
-func newCameraAim(ctx context.Context, deps resource.Dependencies, config resource.Config, logger logging.Logger) (toggleswitch.Switch, error) {
+func newCameraAim(ctx context.Context, deps resource.Dependencies, config resource.Config, logger logging.Logger) (task.Service, error) {
 	conf, err := resource.NativeConfig[*CameraAimConfig](config)
 	if err != nil {
 		return nil, err
@@ -183,8 +191,8 @@ func newCameraAim(ctx context.Context, deps resource.Dependencies, config resour
 		cfg:    conf,
 		logger: logger,
 		arms:   map[string]arm.Arm{},
-		last:   map[string]interface{}{"state": "idle"},
 	}
+	ca.Runner = task.NewRunner(ca.run)
 	ca.camera, err = camera.FromProvider(deps, conf.Camera)
 	if err != nil {
 		return nil, err
@@ -212,38 +220,15 @@ func newCameraAim(ctx context.Context, deps resource.Dependencies, config resour
 
 func (ca *CameraAim) Name() resource.Name { return ca.name }
 
-func (ca *CameraAim) Close(ctx context.Context) error { return nil }
+// Close stops a run in flight, which stops the arms.
+func (ca *CameraAim) Close(ctx context.Context) error {
+	ca.Cancel()
+	return nil
+}
 
+// Status reports whether a run is in flight; GetTaskStatus has the details.
 func (ca *CameraAim) Status(ctx context.Context) (map[string]interface{}, error) {
-	ca.mu.Lock()
-	defer ca.mu.Unlock()
-	return ca.last, nil
-}
-
-func (ca *CameraAim) GetPosition(ctx context.Context, extra map[string]interface{}) (uint32, error) {
-	ca.mu.Lock()
-	defer ca.mu.Unlock()
-	return ca.pos, nil
-}
-
-func (ca *CameraAim) GetNumberOfPositions(ctx context.Context, extra map[string]interface{}) (uint32, []string, error) {
-	return 2, []string{"idle", "aim"}, nil
-}
-
-// SetPosition(1) aims (synchronously); 0 just resets the position.
-func (ca *CameraAim) SetPosition(ctx context.Context, position uint32, extra map[string]interface{}) error {
-	switch position {
-	case 0:
-		ca.mu.Lock()
-		ca.pos = 0
-		ca.mu.Unlock()
-		return nil
-	case 1:
-		_, err := ca.aim(ctx)
-		return err
-	default:
-		return fmt.Errorf("bad position: %d", position)
-	}
+	return taskStatusMap(ctx, ca.Runner)
 }
 
 func (ca *CameraAim) DoCommand(ctx context.Context, cmd map[string]interface{}) (map[string]interface{}, error) {
@@ -254,70 +239,65 @@ func (ca *CameraAim) DoCommand(ctx context.Context, cmd map[string]interface{}) 
 			return nil, err
 		}
 		return p.toMap(), nil
-	case cmd["aim"] == true:
-		return ca.aim(ctx)
-	case cmd["status"] == true:
-		return ca.Status(ctx)
 	}
 	return nil, fmt.Errorf("unknown command %v", cmd)
 }
 
-// aim loops look -> solve -> move until the target is within tolerance or max_iterations runs out.
-func (ca *CameraAim) aim(ctx context.Context) (map[string]interface{}, error) {
-	ca.mu.Lock()
-	if ca.busy {
-		ca.mu.Unlock()
-		return nil, errors.New("aim already running")
+// run is the task body: look -> solve -> move until the target is within tolerance, it can't get any
+// better, or max_iterations runs out. A cancelled run stops the arms.
+func (ca *CameraAim) run(ctx context.Context, input map[string]interface{}, report task.ProgressFunc) (task.Result, error) {
+	steps := []map[string]interface{}{}
+	result := func(outcome, reason string) task.Result {
+		return task.Result{Outcome: outcome, Output: map[string]interface{}{"reason": reason, "steps": steps}}
 	}
-	ca.busy = true
-	ca.last = map[string]interface{}{"state": "running"}
-	ca.mu.Unlock()
-
-	res := map[string]interface{}{}
-	err := func() error {
-		steps := []map[string]interface{}{}
-		defer func() { res["steps"] = steps }()
-		for i := 0; i < ca.cfg.maxIterations(); i++ {
-			p, err := ca.plan(ctx)
-			if err != nil {
-				return err
-			}
-			steps = append(steps, p.toMap())
-			if p.CurrentErrDeg <= ca.cfg.tolerance() && !p.distanceOff(ca.cfg) && p.CurrentViewDeg <= ca.cfg.tolerance() {
-				res["done"] = true
-				res["reason"] = "on target"
-				return nil
-			}
-			if p.unsafe() {
-				return fmt.Errorf("refusing to move: planned pose puts %s %.0f mm from the target (need %.0f)",
-					p.ClosestFrame, p.PlannedClearanceMm, ca.cfg.clearance())
-			}
-			if !p.improves() {
-				res["done"] = true
-				res["reason"] = "can't get closer to the target view within the joint limits"
-				return nil
-			}
-			if err := ca.move(ctx, p); err != nil {
-				return err
-			}
+	for i := 0; i < ca.cfg.maxIterations(); i++ {
+		report(task.Progress{
+			Message:  fmt.Sprintf("round %d of %d: looking", i+1, ca.cfg.maxIterations()),
+			Fraction: task.Fraction(float64(i) / float64(ca.cfg.maxIterations())),
+		})
+		p, err := ca.plan(ctx)
+		if errors.Is(err, errNoTarget) && ctx.Err() == nil {
+			return result(OutcomeNoTarget, err.Error()), nil
 		}
-		res["done"] = false
-		res["reason"] = "max iterations"
-		return nil
-	}()
-
-	ca.mu.Lock()
-	ca.busy = false
-	if err == nil {
-		ca.pos = 1
-		res["state"] = "done"
-	} else {
-		res["state"] = "error"
-		res["error"] = err.Error()
+		if err != nil {
+			return ca.endRun(ctx, result(task.OutcomeCancelled, "cancelled"), err)
+		}
+		steps = append(steps, p.toMap())
+		if p.CurrentErrDeg <= ca.cfg.tolerance() && !p.distanceOff(ca.cfg) && p.CurrentViewDeg <= ca.cfg.tolerance() {
+			return result(task.OutcomeDone, "on target"), nil
+		}
+		if p.unsafe() {
+			return result(OutcomeUnsafe, fmt.Sprintf("planned pose puts %s %.0f mm from the target (need %.0f)",
+				p.ClosestFrame, p.PlannedClearanceMm, ca.cfg.clearance())), nil
+		}
+		if !p.improves() {
+			return result(OutcomeOutOfReach, "can't get closer to the target view within the joint limits"), nil
+		}
+		report(task.Progress{
+			Message:  fmt.Sprintf("round %d of %d: moving, %.1f deg off target", i+1, ca.cfg.maxIterations(), p.CurrentErrDeg),
+			Fraction: task.Fraction(float64(i) / float64(ca.cfg.maxIterations())),
+		})
+		if err := ca.move(ctx, p); err != nil {
+			return ca.endRun(ctx, result(task.OutcomeCancelled, "cancelled"), err)
+		}
 	}
-	ca.last = res
-	ca.mu.Unlock()
-	return res, err
+	return result(OutcomeMaxIterations, "max iterations"), nil
+}
+
+// endRun handles an error from a run: when the run was cancelled it stops the arms and returns the
+// cancelled result, otherwise it passes err on.
+func (ca *CameraAim) endRun(ctx context.Context, cancelled task.Result, err error) (task.Result, error) {
+	if ctx.Err() == nil {
+		return task.Result{}, err
+	}
+	stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for name, a := range ca.arms {
+		if stopErr := a.Stop(stopCtx, nil); stopErr != nil {
+			ca.logger.Warnf("stopping %s after cancel: %v", name, stopErr)
+		}
+	}
+	return cancelled, nil
 }
 
 // move moves each arm that changes, in config order.
@@ -431,7 +411,7 @@ func (ca *CameraAim) plan(ctx context.Context) (*aimPlan, error) {
 	}
 	best := bestDetection(dets, ca.cfg.Label)
 	if best == nil {
-		return nil, fmt.Errorf("no %q detection from %s", ca.cfg.Label, ca.cfg.VisionService)
+		return nil, fmt.Errorf("%w: no %q detection from %s", errNoTarget, ca.cfg.Label, ca.cfg.VisionService)
 	}
 
 	pc, err := ca.targetCamera.NextPointCloud(ctx, nil)
@@ -444,7 +424,7 @@ func (ca *CameraAim) plan(ctx context.Context) (*aimPlan, error) {
 	}
 	targetCam, n := robustCenter(cropped, ca.cfg.maxTargetDistance())
 	if n < ca.cfg.minTargetPoints() {
-		return nil, fmt.Errorf("only %d 3d points in the %q box (need %d)", n, best.Label(), ca.cfg.minTargetPoints())
+		return nil, fmt.Errorf("%w: only %d 3d points in the %q box (need %d)", errNoTarget, n, best.Label(), ca.cfg.minTargetPoints())
 	}
 
 	fs, err := framesystem.NewFromService(ctx, ca.fsSvc, nil)

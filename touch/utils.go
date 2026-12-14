@@ -21,6 +21,7 @@ import (
 	"go.viam.com/rdk/resource"
 	"go.viam.com/rdk/robot/framesystem"
 	"go.viam.com/rdk/services/motion"
+	"go.viam.com/rdk/services/task"
 	"go.viam.com/rdk/services/vision"
 	"go.viam.com/rdk/spatialmath"
 	"go.viam.com/rdk/utils/contextutils/metadata"
@@ -533,4 +534,20 @@ func captureSubDir(ctx context.Context, formatString, metadataKey string) string
 		return ""
 	}
 	return fmt.Sprintf(formatString, value)
+}
+
+// taskStatusMap is a task's GetTaskStatus as a plain map, for a resource's Status.
+func taskStatusMap(ctx context.Context, r *task.Runner) (map[string]interface{}, error) {
+	st, err := r.GetTaskStatus(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]interface{}{"phase": st.Phase.String()}
+	if st.Progress != nil {
+		out["progress"] = st.Progress.Message
+	}
+	if st.LastResult != nil {
+		out["last_outcome"] = st.LastResult.Outcome
+	}
+	return out, nil
 }

@@ -14,8 +14,8 @@ The `erh:vmodutils` module bundles a few utility models for arm-based automation
 6. **`erh:vmodutils:pc-cluster`** — A vision service that segments a camera's point cloud into spatial clusters and returns them as `ObjectPointClouds`.
 7. **`erh:vmodutils:arm-position-saver`** — A switch that records the current arm pose into module config and later moves the arm back to it.
 8. **`erh:vmodutils:multi-arm-position-switch`** — A switch that moves an arm between a configured list of joint positions, one per switch index.
-9. **`erh:vmodutils:base-approach`** — A switch that drives a base toward a detected object (e.g. a table) until it is as close as it can safely get, watching a set of lidars and cameras for obstacles.
-10. **`erh:vmodutils:camera-aim`** — A switch that moves chosen joints (e.g. head and waist) so a detected object lands at a chosen spot in a camera's image.
+9. **`erh:vmodutils:base-approach`** — A task that drives a base toward a detected object (e.g. a table) until it is as close as it can safely get, watching a set of lidars and cameras for obstacles.
+10. **`erh:vmodutils:camera-aim`** — A task that moves chosen joints (e.g. head and waist) so a detected object lands at a chosen spot in a camera's image.
 11. **`erh:vmodutils:motion-with-obstacles`** — A motion service that wraps another (default `builtin`) and, on every `Move`, adds what its cameras currently see as obstacles, minus the robot itself and the spot being picked from or placed on.
 12. **`erh:vmodutils:obstacle`** — A gripper that doesn't grip — it just publishes a set of static `Geometries` so the motion service can avoid them.
 13. **`erh:vmodutils:obstacle-open-box`** — A gripper that publishes the five faces of an open-top box as obstacle geometries, and can drive an arm to the box opening.
@@ -357,7 +357,7 @@ When `write_files_to_capture_directory` is enabled, every move writes the config
 
 ## Model: `erh:vmodutils:base-approach`
 
-**API:** `rdk:component:switch`
+**API:** `rdk:service:task`
 
 Drives a base toward an object a vision service finds (for example a table) and stops when it is as close as it can safely get. Each iteration it:
 
@@ -369,7 +369,14 @@ Drives a base toward an object a vision service finds (for example a table) and 
 
 The target's own points count as obstacles, so the base ends up `stop_distance_mm` from the nearest thing in front of it, normally the target. Every safety sensor and the camera must have a frame connected to the base in the frame system.
 
-Positions: `0` = stop, `1` = approach. Setting `1` starts the approach in the background and `GetPosition` reads `1` until it finishes; setting `0` cancels it and stops the base.
+`Run` does one whole approach and returns when it ends; `GetTaskStatus` shows the current step while it runs, and `Stop` (or cancelling `Run`) stops the base. Outcomes:
+
+- `done` — it got as close as it safely can. `reason` says what limited it.
+- `no_target` — the target was never seen, so the base didn't move.
+- `max_iterations` — `max_iterations` steps ran out first.
+- `cancelled` — stopped; the base is stopped.
+
+The output has the last step's details (as for `plan` below) plus `moved_mm`, `spun_deg` and `seconds`. Other failures (a sensor erroring, say) end with an error.
 
 ### Configuration
 
@@ -417,15 +424,23 @@ Positions: `0` = stop, `1` = approach. Setting `1` starts the approach in the ba
 ### DoCommand
 
 - `{"plan": true}` — look once and return what the next step would be (bearing, clearance, spin/move), plus the target centroid, nearest obstacle, which body part it limits (`limited_by`), the body slabs used (`body`), and clearance per sensor in base (forward, left, up) coordinates, without moving.
-- `{"approach": true}` — run a whole approach and return when it finishes.
-- `{"start": true}` / `{"stop": true}` — same as setting position 1 / 0.
-- `{"status": true}` — result of the last approach (`state`, `reason`, `moved_mm`, `spun_deg`, `clearance_mm`, ...).
 
 ---
 
 ## Model: `erh:vmodutils:camera-aim`
 
-A switch that moves some joints (for example a robot's head, and its waist if needed) so that an object a vision service detects lands at a chosen spot in a camera's image, optionally at a chosen distance from the camera. Position 1 aims (and returns when done). Position 0 does nothing but reset the position.
+**API:** `rdk:service:task`
+
+A task that moves some joints (for example a robot's head, and its waist if needed) so that an object a vision service detects lands at a chosen spot in a camera's image, optionally at a chosen distance from the camera. `Run` aims and returns when it ends; `Stop` (or cancelling `Run`) stops the arms. Outcomes:
+
+- `done` — on target.
+- `out_of_reach` — the joints can't get the view any closer within their limits.
+- `unsafe` — the only helpful move would put a `keep_clear` frame too close to the target, so nothing moved.
+- `no_target` — no detection, or too few 3D points in it.
+- `max_iterations` — `max_iterations` rounds ran out first.
+- `cancelled` — stopped; the arms are stopped.
+
+The output has `reason` and `steps` (each round's plan, as for `plan` below).
 
 How it works:
 
@@ -471,8 +486,6 @@ How it works:
 ### DoCommand
 
 - `{"plan": true}` — look once and return the target's world position, the current and planned aim error and distance, keep-clear clearance (`planned_clearance_mm`, `closest_frame`, `safe`), and current and planned joints (degrees), without moving.
-- `{"aim": true}` — same as setting position 1; returns each round's plan.
-- `{"status": true}` — result of the last aim.
 
 ---
 

@@ -138,9 +138,8 @@ func (cc *cropCamera) DoCommand(ctx context.Context, cmd map[string]interface{})
 	return nil, nil
 }
 
-// NextPointCloud shares captures between concurrent callers, but only returns a capture that
-// started after the call: the source may be on an arm, and an in-flight capture may have been
-// taken from a pose the caller has since moved away from.
+// NextPointCloud shares captures between concurrent callers, but only ones that started after the call,
+// since an arm-mounted source may have moved.
 func (cc *cropCamera) NextPointCloud(ctx context.Context, extra map[string]interface{}) (pointcloud.PointCloud, error) {
 	requested := time.Now()
 	for {

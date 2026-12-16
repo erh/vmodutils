@@ -91,11 +91,11 @@ type cropCamera struct {
 	src camera.Camera
 	fs  framesystem.Service
 
-	lock               sync.Mutex
-	active             bool
-	lastPointCloud     pointcloud.PointCloud
-	lastPointCloudTime time.Time
-	lastPointCloudErr  error
+	lock              sync.Mutex
+	active            bool
+	lastPointCloud    pointcloud.PointCloud
+	lastCaptureStart  time.Time
+	lastPointCloudErr error
 }
 
 func (cc *cropCamera) Name() resource.Name {
@@ -138,51 +138,50 @@ func (cc *cropCamera) DoCommand(ctx context.Context, cmd map[string]interface{})
 	return nil, nil
 }
 
+// NextPointCloud shares captures between concurrent callers, but only returns a capture that
+// started after the call: the source may be on an arm, and an in-flight capture may have been
+// taken from a pose the caller has since moved away from.
 func (cc *cropCamera) NextPointCloud(ctx context.Context, extra map[string]interface{}) (pointcloud.PointCloud, error) {
+	requested := time.Now()
+	for {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 
-	start := time.Now()
-	cc.lock.Lock()
-	if cc.active {
+		if time.Since(requested) > time.Minute {
+			return nil, fmt.Errorf("NextPointCloud timed out waiting for a capture after %v", time.Since(requested))
+		}
+
+		cc.lock.Lock()
+		if !cc.lastCaptureStart.Before(requested) {
+			pc := cc.lastPointCloud
+			err := cc.lastPointCloudErr
+			cc.lock.Unlock()
+			return pc, err
+		}
+		if !cc.active {
+			cc.active = true
+			cc.lock.Unlock()
+			return cc.capture(ctx, extra)
+		}
 		cc.lock.Unlock()
-		return cc.waitForPointCloudAfter(ctx, start)
+
+		time.Sleep(time.Millisecond * 50)
 	}
+}
 
-	cc.active = true
-	cc.lock.Unlock()
-
+func (cc *cropCamera) capture(ctx context.Context, extra map[string]interface{}) (pointcloud.PointCloud, error) {
+	start := time.Now()
 	pc, err := cc.doNextPointCloud(ctx, extra)
 
 	cc.lock.Lock()
 	cc.active = false
 	cc.lastPointCloud = pc
 	cc.lastPointCloudErr = err
-	cc.lastPointCloudTime = time.Now()
+	cc.lastCaptureStart = start
 	cc.lock.Unlock()
 
 	return pc, err
-}
-
-func (cc *cropCamera) waitForPointCloudAfter(ctx context.Context, when time.Time) (pointcloud.PointCloud, error) {
-	for {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-
-		if time.Since(when) > time.Minute {
-			return nil, fmt.Errorf("waitForPointCloudAfter timed out after %v", time.Since(when))
-		}
-
-		cc.lock.Lock()
-		if cc.lastPointCloudTime.After(when) {
-			pc := cc.lastPointCloud
-			err := cc.lastPointCloudErr
-			cc.lock.Unlock()
-			return pc, err
-		}
-		cc.lock.Unlock()
-
-		time.Sleep(time.Millisecond * 50)
-	}
 }
 
 func (cc *cropCamera) srcFrame() string {

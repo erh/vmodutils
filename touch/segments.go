@@ -17,10 +17,11 @@ const (
 	obstaclesVoxels   = "voxels"
 	obstaclesSegments = "segments"
 
-	segmentPlaneIterations = 2000  // RANSAC iterations for the ground plane
-	segmentPlaneTolDeg     = 30    // how far the plane's normal may tip from straight up
-	segmentPlaneMinPoints  = 500   // fewer plane points than this and there's no plane
-	segmentPlaneSample     = 20000 // most points the plane search looks at; all points are then classified
+	segmentPlaneIterations = 2000        // RANSAC iterations for the ground plane
+	segmentPlaneTolDeg     = 30          // how far the plane's normal may tip from straight up
+	segmentPlaneMinPoints  = 500         // fewer plane points than this and there's no plane
+	segmentPlaneSample     = 20000       // most points the plane search looks at; all points are then classified
+	segmentPadMm           = voxelZPadMm // a turned segment box's margin around its points, across
 )
 
 // voxelizeSegments splits off a large horizontal plane in reach (the table) and voxelizes it and the
@@ -34,7 +35,9 @@ func voxelizeSegments(ctx context.Context, pts []r3.Vector, o voxelOptions, plan
 		return nil, nil, voxelStats{}, nil, err
 	}
 	planeCells, ps, planeSeen := voxelize(plane, o)
-	cells, rs, seen := voxelize(rest, o)
+	ro := o
+	ro.keepPoints = true
+	cells, rs, seen := voxelize(rest, ro)
 	for k, c := range planeSeen {
 		if s := seen[k]; s != nil {
 			s.n += c.n
@@ -119,7 +122,11 @@ func segmentBoxes(planeCells, cells []*voxelCell, o voxelOptions) ([]spatialmath
 				loose = append(loose, comp...)
 				continue
 			}
-			b, err := groupBox(comp, o.voxel, name)
+			fit := groupBox
+			if g.prefix == "camera-segment" {
+				fit = segmentBox
+			}
+			b, err := fit(comp, o.voxel, name)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -199,6 +206,47 @@ func footprint(comp []*voxelCell, voxel float64) (x0, x1, y0, y1 float64) {
 		ky0, ky1 = min(ky0, c.k.y), max(ky1, c.k.y)
 	}
 	return float64(kx0) * voxel, float64(kx1+1) * voxel, float64(ky0) * voxel, float64(ky1+1) * voxel
+}
+
+// segmentBox returns the smaller of the group's grid box and the box turned about z that holds its points
+// with segmentPadMm to spare: a long object lying diagonally gets a box along it, a compact one keeps the
+// grid box. Both span the same heights.
+func segmentBox(comp []*voxelCell, voxel float64, name string) (spatialmath.Geometry, error) {
+	x0, x1, y0, y1 := footprint(comp, voxel)
+	gridArea := (x1 - x0) * (y1 - y0)
+	var pts []r3.Vector
+	for _, c := range comp {
+		pts = append(pts, c.pts...)
+	}
+	if len(pts) == 0 {
+		return groupBox(comp, voxel, name)
+	}
+	best, bestDeg := math.Inf(1), 0.0
+	var lo, hi [2]float64
+	for deg := 0.0; deg < 90; deg++ {
+		c, s := math.Cos(deg*math.Pi/180), math.Sin(deg*math.Pi/180)
+		l, h := [2]float64{math.Inf(1), math.Inf(1)}, [2]float64{math.Inf(-1), math.Inf(-1)}
+		for _, p := range pts {
+			u, v := c*p.X+s*p.Y, -s*p.X+c*p.Y
+			l[0], l[1], h[0], h[1] = math.Min(l[0], u), math.Min(l[1], v), math.Max(h[0], u), math.Max(h[1], v)
+		}
+		if a := (h[0] - l[0] + 2*segmentPadMm) * (h[1] - l[1] + 2*segmentPadMm); a < best {
+			best, bestDeg, lo, hi = a, deg, l, h
+		}
+	}
+	if best >= gridArea {
+		return groupBox(comp, voxel, name)
+	}
+	zLo, zHi := comp[0].minZ, comp[0].maxZ
+	for _, c := range comp {
+		zLo, zHi = math.Min(zLo, c.minZ), math.Max(zHi, c.maxZ)
+	}
+	mu, mv := (lo[0]+hi[0])/2, (lo[1]+hi[1])/2
+	c, s := math.Cos(bestDeg*math.Pi/180), math.Sin(bestDeg*math.Pi/180)
+	center := r3.Vector{X: c*mu - s*mv, Y: s*mu + c*mv, Z: (zLo + zHi) / 2}
+	dims := r3.Vector{X: hi[0] - lo[0] + 2*segmentPadMm, Y: hi[1] - lo[1] + 2*segmentPadMm, Z: zHi - zLo + 2*voxelZPadMm}
+	pose := spatialmath.NewPose(center, &spatialmath.OrientationVectorDegrees{OZ: 1, Theta: bestDeg})
+	return spatialmath.NewBox(pose, dims, name)
 }
 
 func groupBox(comp []*voxelCell, voxel float64, name string) (spatialmath.Geometry, error) {

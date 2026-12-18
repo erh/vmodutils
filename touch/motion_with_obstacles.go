@@ -405,6 +405,7 @@ type voxelOptions struct {
 	maxDist       float64 // 0 = no limit
 	maxObstacles  int
 	isSelf        func(r3.Vector) bool
+	keepPoints    bool // keep each obstacle cell's points (for fitting segment boxes)
 }
 
 type voxelStats struct {
@@ -425,6 +426,7 @@ type voxelCell struct {
 	k          voxelKey
 	n          int
 	minZ, maxZ float64
+	pts        []r3.Vector // the cell's points, only with voxelOptions.keepPoints
 }
 
 // voxelZPadMm is added above and below the points in a voxel.
@@ -495,6 +497,9 @@ func voxelize(pts []r3.Vector, o voxelOptions) ([]*voxelCell, voxelStats, map[vo
 			continue
 		}
 		add(counts, k, p)
+		if o.keepPoints {
+			counts[k].pts = append(counts[k].pts, p)
+		}
 	}
 
 	cells := make([]*voxelCell, 0, len(counts))

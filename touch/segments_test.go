@@ -2,6 +2,7 @@ package touch
 
 import (
 	"context"
+	"math"
 	"strings"
 	"testing"
 
@@ -135,4 +136,81 @@ func TestSegmentsCoverEveryPoint(t *testing.T) {
 			}
 		})
 	}
+}
+
+// diagonal returns points on the top and sides of a w-wide, h-tall plank from (x0,y0) to (x1,y1).
+func diagonal(x0, y0, x1, y1, w, z0, z1, step float64) []r3.Vector {
+	d := r3.Vector{X: x1 - x0, Y: y1 - y0}
+	l := d.Norm()
+	u := d.Mul(1 / l)
+	n := r3.Vector{X: -u.Y, Y: u.X}
+	var out []r3.Vector
+	for s := 0.0; s <= l; s += step {
+		for t := -w / 2; t <= w/2; t += step {
+			out = append(out, r3.Vector{X: x0 + u.X*s + n.X*t, Y: y0 + u.Y*s + n.Y*t, Z: z1})
+		}
+		for z := z0; z <= z1; z += step {
+			for _, t := range []float64{-w / 2, w / 2} {
+				out = append(out, r3.Vector{X: x0 + u.X*s + n.X*t, Y: y0 + u.Y*s + n.Y*t, Z: z})
+			}
+		}
+	}
+	return out
+}
+
+func footprintArea(t *testing.T, g spatialmath.Geometry) float64 {
+	t.Helper()
+	d := g.ToProtobuf().GetBox().GetDimsMm()
+	return d.X * d.Y
+}
+
+func TestSegmentsDiagonalObjectGetsTurnedBox(t *testing.T) {
+	pts := grid(-200, 800, -500, 500, 100, 5)             // table
+	obj := diagonal(100, -200, 400, 100, 40, 105, 140, 4) // a 424 mm plank lying at 45 degrees
+	pts = append(pts, obj...)
+	o := voxelOptions{voxel: 30, minPoints: 5, minZ: 30}
+	plane, cells, _, _, err := voxelizeSegments(context.Background(), pts, o, 10)
+	test.That(t, err, test.ShouldBeNil)
+	obs, loose, err := segmentBoxes(plane, cells, o)
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, len(loose), test.ShouldEqual, 0)
+	var seg []spatialmath.Geometry
+	for _, g := range obs {
+		if strings.HasPrefix(g.Label(), "camera-segment") {
+			seg = append(seg, g)
+		}
+	}
+	test.That(t, len(seg), test.ShouldEqual, 1)
+	ov := seg[0].Pose().Orientation().OrientationVectorDegrees()
+	test.That(t, math.Abs(ov.Theta), test.ShouldBeGreaterThan, 30)
+	// Far smaller than the ~330 x 330 mm grid box, and it holds every point of the plank.
+	test.That(t, footprintArea(t, seg[0]), test.ShouldBeLessThan, 0.5*330*330)
+	test.That(t, collidesAll(t, seg, obj), test.ShouldBeTrue)
+}
+
+func TestSegmentsCompactObjectKeepsGridBox(t *testing.T) {
+	pts := grid(-200, 800, -500, 500, 100, 5)
+	obj := column(300, 360, 0, 60, 105, 200, 4)
+	pts = append(pts, obj...)
+	o := voxelOptions{voxel: 30, minPoints: 5, minZ: 30}
+	plane, cells, _, _, err := voxelizeSegments(context.Background(), pts, o, 10)
+	test.That(t, err, test.ShouldBeNil)
+	obs, _, err := segmentBoxes(plane, cells, o)
+	test.That(t, err, test.ShouldBeNil)
+	for _, g := range obs {
+		if strings.HasPrefix(g.Label(), "camera-segment") {
+			test.That(t, g.Pose().Orientation().OrientationVectorDegrees().Theta, test.ShouldAlmostEqual, 0, 1e-6)
+			test.That(t, collidesAll(t, []spatialmath.Geometry{g}, obj), test.ShouldBeTrue)
+		}
+	}
+}
+
+func collidesAll(t *testing.T, obs []spatialmath.Geometry, pts []r3.Vector) bool {
+	t.Helper()
+	for _, p := range pts {
+		if !collides(t, obs, p) {
+			return false
+		}
+	}
+	return true
 }

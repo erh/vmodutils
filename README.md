@@ -528,6 +528,15 @@ Pass extra `{"camera_obstacles": false}` to skip it for one move.
 | `keep_out_radius_mm` | 50 | Radius of the columns at the start and goal. |
 | `max_distance_mm` | 1200 | Points farther than this from the moving component are ignored. |
 | `max_obstacles` | 400 | Most boxes added per move. |
+| `obstacle_shape` | `voxels` | `voxels`: one box per voxel. `segments`: one box per object (below). |
+| `plane_distance_mm` | 10 | With `segments`: points this close to the table plane count as the table. Raise it for a noisy or warped table. |
+
+With `"obstacle_shape": "segments"`, each move first splits off a large horizontal plane in reach (the table), then boxes each connected group of voxels: a thin slab per table area, one box per object. The planner gets a handful of boxes instead of hundreds.
+
+- A group's box spans its whole footprint, so an L-shaped or hollow object is filled in.
+- A group that reaches a keep-out column stays one box per voxel, so the spot being touched and the piece being grabbed stay clear.
+- Remembered voxels stay voxels. Segment boxes count first toward `max_obstacles`; voxels (column groups and memory) get what's left, nearest the moving component first.
+- Picking the plane is rdk's RANSAC, and it isn't always the largest plane. If it picks an object's top, that slice becomes a slab and the rest of the object still gets its own box. If table points stray more than `plane_distance_mm` from the plane, they can join objects into one bigger box; raise `plane_distance_mm`.
 
 DoCommand `{"obstacles": "<component>"}` returns what a move of that component would avoid right now (keep-out column at its current spot only): counts of dropped points by reason, `count`, and the box `centers` in world mm. Other DoCommands go to the wrapped service.
 

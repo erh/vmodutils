@@ -52,6 +52,10 @@ type MotionWithObstaclesConfig struct {
 	KeepOutRadiusMm float64 `json:"keep_out_radius_mm,omitempty"` // column radius around start and goal, default 50
 	MaxDistanceMm   float64 `json:"max_distance_mm,omitempty"`    // ignore points farther than this from the component, default 1200
 	MaxObstacles    int     `json:"max_obstacles,omitempty"`      // keep the fullest voxels, default 400
+	// ObstacleShape is "voxels" (default: one box per voxel) or "segments" (the table plane split off, then
+	// one box per connected group of voxels: one per object).
+	ObstacleShape   string  `json:"obstacle_shape,omitempty"`
+	PlaneDistanceMm float64 `json:"plane_distance_mm,omitempty"` // segments: points this close to the table plane are on it, default 10
 }
 
 func (c *MotionWithObstaclesConfig) motionName() string {
@@ -66,6 +70,9 @@ func (c *MotionWithObstaclesConfig) minZ() float64       { return defaultF(c.Min
 func (c *MotionWithObstaclesConfig) selfMargin() float64 { return defaultF(c.SelfMarginMm, 50) }
 func (c *MotionWithObstaclesConfig) keepOut() float64    { return defaultF(c.KeepOutRadiusMm, 50) }
 func (c *MotionWithObstaclesConfig) maxDist() float64    { return defaultF(c.MaxDistanceMm, 1200) }
+
+func (c *MotionWithObstaclesConfig) segments() bool     { return c.ObstacleShape == obstaclesSegments }
+func (c *MotionWithObstaclesConfig) planeDist() float64 { return defaultF(c.PlaneDistanceMm, 10) }
 
 func (c *MotionWithObstaclesConfig) minPoints() int {
 	if c.MinPoints <= 0 {
@@ -88,6 +95,12 @@ func (c *MotionWithObstaclesConfig) Validate(path string) ([]string, []string, e
 	}
 	if c.VoxelMm < 0 || c.KeepOutRadiusMm < 0 || c.MaxDistanceMm < 0 {
 		return nil, nil, fmt.Errorf("%s: voxel_mm, keep_out_radius_mm and max_distance_mm can't be negative", path)
+	}
+	if c.ObstacleShape != "" && c.ObstacleShape != obstaclesVoxels && c.ObstacleShape != obstaclesSegments {
+		return nil, nil, fmt.Errorf("%s: obstacle_shape must be %q or %q, not %q", path, obstaclesVoxels, obstaclesSegments, c.ObstacleShape)
+	}
+	if c.PlaneDistanceMm < 0 {
+		return nil, nil, fmt.Errorf("%s: plane_distance_mm can't be negative", path)
 	}
 	deps := []string{motion.Named(c.motionName()).String(), framesystem.PublicServiceName.String()}
 	deps = append(deps, c.Cameras...)
@@ -262,7 +275,17 @@ func (m *motionWithObstacles) obstacles(ctx context.Context, component string, g
 	if near != nil {
 		opts.near, opts.maxDist = *near, m.cfg.maxDist()
 	}
-	cells, stats, seen := voxelize(pts, opts)
+	var planeCells, cells []*voxelCell
+	var stats voxelStats
+	var seen map[voxelKey]*voxelCell
+	if m.cfg.segments() {
+		planeCells, cells, stats, seen, err = voxelizeSegments(ctx, pts, opts, m.cfg.planeDist())
+		if err != nil {
+			return nil, voxelStats{}, fmt.Errorf("segmenting: %w", err)
+		}
+	} else {
+		cells, stats, seen = voxelize(pts, opts)
+	}
 	var remembered []*voxelCell
 	var others []spatialmath.Geometry
 	if m.store != nil {
@@ -279,9 +302,31 @@ func (m *motionWithObstacles) obstacles(ctx context.Context, component string, g
 		remembered = rememberedCells(stored, opts)
 		others = m.store.others(ctx, m.fsSvc)
 	}
-	obs, dropped, err := cellsToBoxes(cells, remembered, opts)
-	if err != nil {
-		return nil, stats, err
+	var obs []spatialmath.Geometry
+	var dropped int
+	if m.cfg.segments() {
+		// One box per object. Voxels of objects at a keep-out column, and what the memory holds (it isn't
+		// seen as a whole), stay voxels; segment boxes count first toward max_obstacles, voxels get what's left.
+		segs, loose, err := segmentBoxes(planeCells, cells, opts)
+		if err != nil {
+			return nil, stats, err
+		}
+		voxOpts := opts
+		voxOpts.maxObstacles = max(0, opts.maxObstacles-len(segs))
+		vox, d, err := cellsToBoxes(loose, remembered, voxOpts)
+		if err != nil {
+			return nil, stats, err
+		}
+		if opts.maxObstacles > 0 && voxOpts.maxObstacles == 0 {
+			d = len(loose) + len(remembered) // cellsToBoxes treats 0 as no cap
+			vox = nil
+		}
+		obs, dropped = append(segs, vox...), d
+	} else {
+		obs, dropped, err = cellsToBoxes(cells, remembered, opts)
+		if err != nil {
+			return nil, stats, err
+		}
 	}
 	obs = append(obs, others...)
 	stats.Stored = len(others)
@@ -360,6 +405,7 @@ type voxelOptions struct {
 	maxDist       float64 // 0 = no limit
 	maxObstacles  int
 	isSelf        func(r3.Vector) bool
+	keepPoints    bool // keep each obstacle cell's points (for fitting segment boxes)
 }
 
 type voxelStats struct {
@@ -380,6 +426,7 @@ type voxelCell struct {
 	k          voxelKey
 	n          int
 	minZ, maxZ float64
+	pts        []r3.Vector // the cell's points, only with voxelOptions.keepPoints
 }
 
 // voxelZPadMm is added above and below the points in a voxel.
@@ -450,6 +497,9 @@ func voxelize(pts []r3.Vector, o voxelOptions) ([]*voxelCell, voxelStats, map[vo
 			continue
 		}
 		add(counts, k, p)
+		if o.keepPoints {
+			counts[k].pts = append(counts[k].pts, p)
+		}
 	}
 
 	cells := make([]*voxelCell, 0, len(counts))
